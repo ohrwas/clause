@@ -19,7 +19,7 @@ from rich.table import Table
 from . import __version__
 from .api import (
     AGENTS, EMPTY_HINT, TIERS, Clause, compare_payload, connect, describe, envelope, event, has_data,
-    load, match_view, rules_payload, split_rules, sync_venue,
+    confirm_match, load, match_view, rules_payload, run_sync, split_rules,
 )
 from .api import title_of as _title
 from .diff import compare, version_diff
@@ -205,25 +205,22 @@ def sync(
     if loop:
         _need(interval >= 1, "--interval must be 1 or more seconds", json_out)
         return _run_events(lambda store, on_event, stop: _live().run_loop(store, venues, interval, on_event, stop))
-    store, http = _store(current_analysis=True), Http()
-    result, failed, interrupted = {}, False, False
-    for v in venues:
-        if not json_out:
-            err.print(f"[bold]Syncing {v}[/bold]")
-        stats = sync_venue(
-            store, http, v, max_events,
-            on_progress=None if json_out else lambda vv, n: err.print(f"  {vv}: {n:,} markets…"),
-            on_warn=lambda msg: err.print(f"[yellow]warning:[/yellow] {escape(msg)}"),
-        )
+    store = _store(current_analysis=True)
+    if not json_out:
+        err.print("[bold]Syncing " + ", ".join(venues) + "[/bold]")
+    result = run_sync(
+        store, venues, max_events,
+        on_warn=lambda msg: err.print(f"[yellow]warning:[/yellow] {escape(msg)}"),
+        on_progress=None if json_out else lambda vv, n: err.print(f"  {vv}: {n:,} markets…"),
+    )
+    failed = any(s.get("partial") for s in result.values())
+    interrupted = any(s.get("error") == "interrupted" for s in result.values())
+    for v, stats in result.items():
         if stats.get("partial"):
-            failed, interrupted = True, stats["error"] == "interrupted"
             err.print(
-                f"[red]{v} sync stopped early:[/red] {escape(stats['error'])}. "
+                f"[red]{v} sync stopped early:[/red] {escape(str(stats.get('error', 'incomplete')))}. "
                 f"Kept {stats['seen']:,} markets already fetched; re-run [bold]clause sync[/bold] to finish."
             )
-        result[v] = stats
-        if interrupted:
-            break
     errors = [f"{v}: {s['error']}" for v, s in result.items() if s.get("error")]
     payload = {**result, "error": "; ".join(errors)} if errors else result
     if not _emit(payload, json_out):
@@ -280,7 +277,7 @@ def search(
         return
     t = Table(show_lines=False)
     for col in ("ref", "market", "price", "vol", "risk"):
-        t.add_column(col)
+        t.add_column(col, no_wrap=col != "ref" and col != "market", overflow="fold" if col == "ref" else "ellipsis")
     for r in rows:
         t.add_row(escape(r["ref"]), escape(_title(r))[:90], _fmt_price(r["yes_price"]), _fmt_vol(r["volume"]), str(r["risk_score"]))
     out.print(t)
@@ -524,60 +521,34 @@ def watch_list(json_out: JsonOpt = False):
 @watch_app.command("run")
 @_guard
 def watch_run(
-    interval: Annotated[Optional[int], typer.Option(help="Seconds between polls (default 300; 60 with --pairs).")] = None,
+    interval: Annotated[Optional[int], typer.Option(help="Seconds between polls (default 60).")] = None,
     once: Annotated[bool, typer.Option("--once", help="Poll once and exit (for cron).")] = False,
-    pairs: Annotated[bool, typer.Option("--pairs", help="Watch every market in a confirmed pair; emits rules_changed and pair_demoted.")] = False,
+    pairs: Annotated[bool, typer.Option("--pairs", help="Watch only markets in confirmed pairs (default: those plus the watchlist).")] = False,
 ):
     """Poll watched markets; print one JSON line per event (rules_changed / pair_demoted / error) to stdout.
 
     One failing market never stops the others; its error is reported as an event and the loop goes on.
     """
-    interval = interval if interval is not None else (60 if pairs else 300)
+    interval = interval if interval is not None else 60
     _need(interval >= 1, "--interval must be 1 or more seconds", False)
-    store, http = _store(), Http()
-    if pairs:
-        refs = store.confirmed_refs()
-        if not refs:
-            err.print("No confirmed pairs yet. Confirm one with: clause match confirm <id> --by NAME")
-            raise typer.Exit(1)
-        err.print(f"Watching {len(refs)} market(s) in confirmed pairs every {interval}s. Ctrl-C to stop.")
-        stop = threading.Event()
-
-        def emit(e):
-            _jsonl(e)
-            if once and e.get("event") == "heartbeat":  # one full round done
-                stop.set()
-
-        try:
-            _live().watch_refs(store, store.confirmed_refs, interval, emit, stop)  # re-read each round: new confirmations are picked up
-        except KeyboardInterrupt:
-            stop.set()
-        return
-    refs = store.watch_list()
-    if not refs:
-        err.print("Watchlist is empty. Add with: clause watch add <ref>")
+    live, store, stop = _live(), _store(), threading.Event()
+    refs = store.confirmed_refs if pairs else (lambda: live.refs_to_watch(store))  # re-read each round
+    if not refs():
+        err.print("No confirmed pairs yet. Confirm one with: clause match confirm <id> --by NAME" if pairs else "Watchlist is empty. Add with: clause watch add <ref>")
         raise typer.Exit(1)
-    err.print(f"Watching {len(refs)} market(s) every {interval}s. Ctrl-C to stop.")
-    while True:
-        for ref in refs:
-            try:
-                venue, ident = parse_ref(ref)
-                m = fetch_market(http, venue, ident)
-                stats = store.upsert_markets([m])
-                if stats["changed"]:
-                    prev = store.rule_text(stats["changes"][0]["old_hash"])
-                    _jsonl({
-                        "event": "rules_changed", "ref": m.ref, "title": m.title, "url": m.url, "at": now_iso(),
-                        "diff": version_diff(prev, m.full_rules),
-                        "flags": [f.code for f in analyze(m.rules, m.sources).flags],
-                    })
-            except (BrokenPipeError, KeyboardInterrupt):
-                raise
-            except Exception as e:  # keep watching the other markets
-                _jsonl({"event": "error", "ref": ref, "error": _describe(e), "at": now_iso()})
-        if once:
-            return
-        time.sleep(interval)
+    err.print(f"Watching {len(refs())} market(s) every {interval}s. Ctrl-C to stop.")
+
+    def emit(e):
+        if once and e.get("event") == "heartbeat":  # one full round done (no heartbeat line for cron runs)
+            stop.set()
+        else:
+            _jsonl(e)
+
+    try:
+        live.watch_refs(store, refs, interval, emit, stop)
+    except KeyboardInterrupt:
+        stop.set()
+        raise  # _guard turns this into exit 130
 
 
 def _jsonl(obj: dict) -> None:
@@ -650,7 +621,7 @@ def match_run(
 def _print_match_table(views: list[dict]) -> None:
     t = Table()
     for c in ("id", "score", "status", "differ", "kalshi", "other venue"):
-        t.add_column(c)
+        t.add_column(c, no_wrap=c in ("id", "score", "status"), overflow="fold" if c == "differ" else "ellipsis")
     for v in views:
         codes = sorted({d["code"] for d in v["differences"]})
         t.add_row(
@@ -691,10 +662,12 @@ def match_show(mid: Annotated[str, typer.Argument(metavar="MATCH_ID")], json_out
     r = store.get_match(mid)
     if not r:
         _fail(f"no match {mid}", json_out)
-    v = _match_view(store, r)
+    v = match_view(store, r, fresh=True)  # differences recomputed from today's rules
     if _emit(v, json_out):
         return
     out.print(f"[bold]{escape(v['match_id'])}[/bold] · score {v['score']:.2f} · {v['status']}")
+    if v.get("confirmed_at") or v.get("confirmed_by"):
+        out.print(f"  confirmed by {escape(str(v.get('confirmed_by') or 'unknown'))} at {escape(str(v.get('confirmed_at') or '?'))}")
     for side in ("kalshi", "poly"):
         s = v[side]
         label = {"kalshi": "Kalshi", "poly": "Polymarket", "polyus": "Polymarket US"}[s["venue"]]
@@ -702,13 +675,15 @@ def match_show(mid: Annotated[str, typer.Argument(metavar="MATCH_ID")], json_out
         out.print(f"         {escape(s['title'] or '')}  [dim]{escape(s['url'] or '')}[/dim]")
     out.print()
     _print_differences(v["differences"])
-    out.print(f"\nFull text diff: [bold]clause diff {escape(v['kalshi']['ref'])} {escape(v['poly']['ref'])} --text[/bold]")
+    out.print(f"\nConfirm (bots: pass --expect so a rules edit in between is caught): [bold]clause match confirm {escape(v['match_id'])} --expect {v['confirm_token']} --by NAME[/bold]")
+    out.print(f"Full text diff: [bold]clause diff {escape(v['kalshi']['ref'])} {escape(v['poly']['ref'])} --text[/bold]")
 
 
-def _set_status(mid: str, status: str, json_out: bool, by: str | None = None) -> None:
+def _set_status(mid: str, status: str, json_out: bool, by: str | None = None, expect: str | None = None) -> None:
     store = _store()
-    ok = store.set_match_status(mid, status, by=by) if by else store.set_match_status(mid, status)
-    if not ok:
+    if status == "confirmed":
+        confirm_match(store, mid, by, expect)
+    elif not store.set_match_status(mid, status):
         _fail(f"no match {mid}", json_out)
     payload = {"match_id": mid, "status": status, **({"by": by} if by else {})}
     if not _emit(payload, json_out):
@@ -720,10 +695,14 @@ def _set_status(mid: str, status: str, json_out: bool, by: str | None = None) ->
 def match_confirm(
     mid: Annotated[str, typer.Argument(metavar="MATCH_ID")],
     by: Annotated[Optional[str], typer.Option("--by", help="Who checked this pair (a name or agent id); recorded with the rules fingerprint.")] = None,
+    expect: Annotated[Optional[str], typer.Option("--expect", help="Token from `match show`; fails if either side's rules changed since (recommended for bots).")] = None,
     json_out: JsonOpt = False,
 ):
-    """Label a pair as the same event. Records the rules as they are now; if either side's rules change later, the pair drops out of `clause pairs`."""
-    _set_status(mid, "confirmed", json_out, by)
+    """Label a pair as the same event. Refuses while today's rules show a high or medium difference.
+
+    Records the rules as they are now; if either side's rules change later, the pair drops out of `clause pairs`.
+    """
+    _set_status(mid, "confirmed", json_out, by, expect)
 
 
 @match_app.command("reject")
@@ -796,7 +775,8 @@ def pairs(
         return
     t = Table()
     for col in ("tier", "kalshi", "price", "other", "price ", "gap", "why"):
-        t.add_column(col)
+        key = col in ("tier", "price", "price ", "gap")
+        t.add_column(col, no_wrap=key, min_width=9 if col == "tier" else None, overflow="fold" if col in ("kalshi", "other") else "ellipsis")
     for it in items:
         k, o = it["kalshi"], it["other"]
         t.add_row(
@@ -862,16 +842,17 @@ def mcp():
 def connect_cmd(
     agent: Annotated[str, typer.Argument(help="claude, codex or cursor.")],
     print_only: Annotated[bool, typer.Option("--print", help="Show what would be done without doing it.")] = False,
+    force: Annotated[bool, typer.Option("--force", help="Cursor: replace a different existing `clause` entry.")] = False,
     json_out: JsonOpt = False,
 ):
     """Register `clause mcp` with an AI agent in one step (idempotent; config files are backed up first).
 
     Any other MCP-capable agent: point it at the stdio command `clause mcp`.
     """
-    data = connect(agent, print_only)
+    data = connect(agent, print_only, force=force)
     if _emit(data, json_out):
         return
-    verb = {"added": "Connected", "updated": "Updated", "unchanged": "Already connected"}.get(data["action"], "Would do")
+    verb = {"added": "Connected", "updated": "Updated", "unchanged": "Already connected", "exists_custom": "Exists (custom), left unchanged"}.get(data["action"], "Would do")
     out.print(f"[bold]{verb}[/bold]: {escape(data.get('command') or data['path'])} ({data['action']})")
     if print_only and data.get("config"):
         out.print(escape(data["config"]))

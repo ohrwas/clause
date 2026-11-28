@@ -32,7 +32,7 @@ class FakeHttp:
         self.calls.append((url, dict(params or {})))
         if "/markets" in url and "/market/" not in url:
             off = (params or {}).get("offset", 0)
-            return self.pages[min(off // 2, len(self.pages) - 1)] if self.pages else {"markets": []}
+            return self.pages[min(off // polymarket_us.PAGE, len(self.pages) - 1)] if self.pages else {"markets": []}
         path = url.split("/v1/")[1]
         if path not in self.by_path:
             req = httpx.Request("GET", url)
@@ -59,10 +59,16 @@ def test_yes_no_stays_single():
 def test_side_keys_stable_and_valid():
     out = polymarket_us.normalize(mkt(sides=[side("Over", "0.5"), side("Under", "0.5")]))
     assert [m.id.split(".")[-1] for m in out] == ["over", "under"]
-    out = polymarket_us.normalize(mkt(sides=[side("+1.50", "0.5"), side("-1.50", "0.5")]))
+    out = polymarket_us.normalize(mkt(sides=[dict(side("+1.50", "0.5"), id="1"), dict(side("-1.50", "0.5"), id="2")]))
     assert len({m.id for m in out}) == 2
-    dup = polymarket_us.normalize(mkt(sides=[side("Tigers", "0.5"), side("Tigers", "0.5")]))
-    assert [m.id.split(".")[-1] for m in dup] == ["side1", "side2"]
+    ts = [dict(side("Tigers", "0.5"), id="11"), dict(side("Tigers", "0.6"), id="12")]
+    dup = polymarket_us.normalize(mkt(sides=ts))
+    assert [m.id.split(".")[-1] for m in dup] == ["s11", "s12"]
+    # reordering the payload must not swap which key points at which side
+    rev = {m.id: m.yes_price for m in polymarket_us.normalize(mkt(sides=ts[::-1]))}
+    assert rev == {m.id: m.yes_price for m in dup}
+    with pytest.raises(KeyError):  # no abbreviation, no ids, same name: refuse rather than guess by position
+        polymarket_us.normalize(mkt(sides=[side("Tigers", "0.5"), side("Tigers", "0.5")]))
     weird = polymarket_us.normalize(mkt(sides=[side("A B/C!", "0.5"), side("D", "0.5")]))
     for m in weird:
         parse_ref(m.ref)  # must be a valid ref
@@ -138,3 +144,16 @@ def test_refs_and_venue_aliases():
         parse_ref("polyus:")
     with pytest.raises(ClauseError):
         parse_ref("https://polymarket.us/other/x")
+
+
+def test_non_string_fields_are_coerced():
+    m = polymarket_us.normalize(mkt(question=123, description=None, endDate=20261212, category=7))[0]
+    assert (m.title, m.rules, m.close_time, m.category) == ("123", "", "20261212", "7")
+
+
+def test_pagination_without_ids_continues(monkeypatch):
+    monkeypatch.setattr(polymarket_us, "PAGE", 1)
+    noid = lambda slug: {k: v for k, v in mkt(slug).items() if k != "id"}
+    pages = [{"markets": [noid("a")]}, {"markets": [noid("b")]}, {"markets": [noid("c")]}, {"markets": []}]
+    ids = [m.id for m in iter_markets(FakeHttp(pages), "polyus")]
+    assert [i.split(".")[0] for i in ids[::2]] == ["a", "b", "c"]

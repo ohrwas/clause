@@ -11,11 +11,13 @@ Every method returns a plain dict identical to the matching CLI `--json` output
 from __future__ import annotations
 
 import json
+import os
 import queue
 import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -34,8 +36,9 @@ from .venues import fetch_market, iter_markets
 
 TIERS = ("tradeable", "strict", "review", "all")
 AGENTS = ("claude", "codex", "cursor")
-_CLOSED = {"stale", "closed", "settled", "finalized", "resolved", "determined", "inactive"}
-SAFE_FLOOR = 0.75  # an ad-hoc `check` of two markets that are not in the registry needs at least this match score
+FRESH_SECONDS = 300  # a pair is only tradeable/SAFE while both markets were synced within this many seconds
+MAX_LIMIT = 200  # most rows `pairs` (and each MCP tool) returns in one call
+SCAN_ROWS = 5000  # `pairs` tiers other than tradeable look at the best-scoring matches only
 
 
 # ------------------------------------------------------------------ helpers shared with the CLI
@@ -121,12 +124,13 @@ def load(ref: str, live: bool, store: Store, http: Http | None = None) -> tuple[
         if row:
             row["rules"] = split_rules(row.get("full_rules"))
             return row, None
+    hint = "" if has_data(store) else " (No local data yet. Run: clause sync)"
     try:
         m = fetch_market(http or Http(), venue, ident)
-    except ClauseError:
-        raise
+    except ClauseError as e:
+        raise ClauseError(f"{e}{hint}") from e
     except Exception as e:  # anything the venue can throw at us: report it, don't crash
-        raise ClauseError(f"{ref}: {describe(e)}") from e
+        raise ClauseError(f"{ref}: {describe(e)}{hint}") from e
     stats = store.upsert_markets([m])
     d = m.to_dict()
     d["full_rules"] = m.full_rules
@@ -184,58 +188,96 @@ def _side(m: dict | None, ref: str, now: datetime) -> dict:
     }
 
 
-def _classify(row: dict, k: dict, o: dict) -> dict:
-    """Tier for a stored match. Uses matcher's classify(); until it lands, nothing is ever 'tradeable'."""
-    f = getattr(match_mod, "classify", None)
-    if f:
-        return f(row, k, o, row["differences"])
-    tier = {"rejected": "rejected", "confirmed": "review"}.get(row["status"], "candidate")
-    return {"tier": tier, "reasons": ["tradeable gate unavailable in this build"] if tier == "review" else []}
+def _prep(store: Store, ref: str) -> dict:
+    """The stored market with its current rules text (what diff/classify need)."""
+    m = store.get(ref) or {}
+    if m:
+        m["rules"] = split_rules(m.get("full_rules"))
+    return m
 
 
-def _is_strict(row: dict, k: dict, o: dict) -> bool:
-    f = getattr(match_mod, "auto_tier", None)  # TODO(precision): confirm auto_tier's signature and return value
-    if not f:
-        return False
-    try:
-        t = f(row, k, o, row["differences"])
-    except TypeError:
-        return False
-    return t == "strict" or (isinstance(t, dict) and t.get("tier") == "strict")
+def assess(row: dict, k: dict, o: dict, now: datetime, check_fresh: bool = True) -> dict:
+    """The single decision for a pair, always from the CURRENT stored rules (never the differences saved at match time).
+
+    Returns {tier: tradeable|strict|review|rejected, reasons, differences}. 'strict' = passes every automatic gate but
+    nobody has confirmed it. Anything stale (older than FRESH_SECONDS), closed or changed since confirmation is review.
+    """
+    diffs = compare_rules(k, o)
+    c = match_mod.classify(row, k, o, diffs)
+    auto = match_mod.auto_tier(row, k, o, diffs)
+    reasons, tier = list(c["reasons"]), c["tier"]
+    for name, m in (("kalshi", k), ("other", o)):
+        age = _age_s(m, now) if check_fresh else None
+        if age is not None and age > FRESH_SECONDS:
+            reasons.append(f"stale data: {name} last synced {age // 60} min ago; run clause sync or keep sync --loop running")
+    open_ok = all((m.get("status") or "").lower() in match_mod.OPEN_STATUSES for m in (k, o))
+    stale = any("stale data" in r for r in reasons)
+    if tier == "tradeable" and stale:
+        tier = "review"
+    elif tier == "candidate":
+        tier = "review"
+    if tier == "review" and row.get("status") != "confirmed" and auto["tier"] == "strict" and open_ok and not stale:
+        tier, reasons = "strict", ["unconfirmed: strict auto-match only"]
+    return {"tier": tier, "reasons": reasons, "differences": diffs}
 
 
 def _pair_item(store: Store, row: dict, now: datetime) -> dict:
-    k, o = store.get(row["kalshi_ref"]) or {}, store.get(row["poly_ref"]) or {}
-    c = _classify(row, k, o)
-    tier = "review" if c["tier"] == "candidate" else c["tier"]
-    if c["tier"] == "candidate" and _is_strict(row, k, o):
-        tier = "strict"
+    k, o = _prep(store, row["kalshi_ref"]), _prep(store, row["poly_ref"])
+    a = assess(row, k, o, now)
     kp, op = k.get("yes_price"), o.get("yes_price")
     return {
-        "match_id": row["match_id"], "tier": tier, "reasons": list(c.get("reasons") or []), "status": row["status"],
+        "match_id": row["match_id"], "tier": a["tier"], "reasons": a["reasons"], "status": row["status"],
         "score": row["score"], "kalshi": _side(k, row["kalshi_ref"], now), "other": _side(o, row["poly_ref"], now),
         "gap": round(abs(kp - op), 4) if isinstance(kp, (int, float)) and isinstance(op, (int, float)) else None,
-        "differences": row["differences"],
+        "differences": a["differences"],
     }
 
 
-def match_view(store: Store, r: dict) -> dict:
-    k, p = store.get(r["kalshi_ref"]) or {}, store.get(r["poly_ref"]) or {}
+def confirm_token(k: dict, o: dict) -> str:
+    """Fingerprint of both sides' current rules: first 8 chars of each hash."""
+    return f"{(k.get('rules_hash') or '')[:8]}:{(o.get('rules_hash') or '')[:8]}"
+
+
+def match_view(store: Store, r: dict, fresh: bool = False) -> dict:
+    """One match for display. fresh=True recomputes the differences from the current rules and adds the confirm token."""
+    k, p = (_prep(store, r["kalshi_ref"]), _prep(store, r["poly_ref"])) if fresh else (store.get(r["kalshi_ref"]) or {}, store.get(r["poly_ref"]) or {})
+    diffs = compare_rules(k, p) if fresh and k and p else r["differences"]
 
     def side(ref, m):
         return {"ref": ref, "venue": ref.partition(":")[0], "title": title_of(m) if m else None, "close_time": m.get("close_time"),
                 "yes_price": m.get("yes_price"), "url": m.get("url")}
 
-    return {
+    view = {
         "match_id": r["match_id"], "status": r["status"], "score": r["score"],
-        "rules_differ": bool(r["differences"]), "differences": r["differences"],
+        "rules_differ": bool(diffs), "differences": diffs,
         "kalshi": side(r["kalshi_ref"], k), "poly": side(r["poly_ref"], p),  # "poly" holds the other venue (poly: or polyus:)
+        **({"confirmed_by": r.get("confirmed_by"), "confirmed_at": r.get("confirmed_at")} if r.get("confirmed_at") or r.get("confirmed_by") else {}),
     }
+    if fresh:
+        view["confirm_token"] = confirm_token(k, p)
+    return view
 
 
-def sync_venue(store: Store, http: Http, v: str, max_events=None, on_progress=None, on_warn=None) -> dict:
-    """Sync one venue. A failure midway keeps what was fetched and returns stats with partial=True and error."""
-    t0, started, counter, skipped = time.time(), now_iso(), {"n": 0}, []
+def confirm_match(store: Store, mid: str, by: str | None = None, expect: str | None = None) -> None:
+    """Confirm a pair. Refuses if today's rules show a high/medium difference, or if --expect no longer matches."""
+    r = store.get_match(mid)
+    if not r:
+        raise ClauseError(f"no match {mid}")
+    k, o = _prep(store, r["kalshi_ref"]), _prep(store, r["poly_ref"])
+    if not k or not o:
+        raise ClauseError(f"can't confirm {mid}: one of the markets is not in the local snapshot (run clause sync)")
+    if expect and expect != confirm_token(k, o):
+        raise ClauseError(f"rules changed since you looked (expected {expect}, now {confirm_token(k, o)}); re-run `clause match show {mid}`")
+    bad = [f"{d['code']}: {d['message']}" for d in compare_rules(k, o) if d["severity"] in ("high", "medium")]
+    if bad:
+        raise ClauseError(f"refusing to confirm {mid}: " + "; ".join(bad))
+    if not (store.set_match_status(mid, "confirmed", by=by) if by else store.set_match_status(mid, "confirmed")):
+        raise ClauseError(f"no match {mid}")
+
+
+def _sync_capped(store: Store, http: Http, v: str, max_events, on_progress=None, on_warn=None) -> dict:
+    """Quick capped sync of one venue (--max-events, for tests). Never marks anything stale."""
+    t0, counter, skipped = time.time(), {"n": 0}, []
 
     def counted(it):
         for m in it:
@@ -254,19 +296,48 @@ def sync_venue(store: Store, http: Http, v: str, max_events=None, on_progress=No
         stats["error"] = "interrupted" if isinstance(e, KeyboardInterrupt) else describe(e, store.path)
     stats["skipped"] = len(skipped)
     warn = on_warn or (lambda _m: None)
-    if not stats.get("partial") and max_events is None:
-        # Complete sync: markets that dropped out of the open feed are marked stale (hidden from search/flags/match).
-        before = store.live_count(v) - stats["new"]
-        if stats["seen"] >= max(1, before // 2):
-            stats["stale"] = store.mark_stale(v, started)
-        else:
-            warn(f"{v} returned far fewer markets than stored; not marking missing ones stale")
     for note in skipped[:3]:
         warn(note)
     if len(skipped) > 3:
         warn(f"… and {len(skipped) - 3} more malformed markets skipped")
     stats["seconds"] = round(time.time() - t0, 1)
     return stats
+
+
+def run_sync(store: Store, venues: list[str], max_events: int | None = None, on_warn=None, on_progress=None, on_event=None) -> dict:
+    """One-shot sync -> {venue: stats}. The real work (parallel venues, outage-safe stale marking) is live.sync_cycle;
+    only the quick capped --max-events variant (which never marks stale) runs sequentially here."""
+    if max_events is not None:
+        http, result = Http(), {}
+        for v in venues:
+            result[v] = _sync_capped(store, http, v, max_events, on_progress, on_warn)
+            if result[v].get("error") == "interrupted":
+                break
+        return result
+    live, changes, stop = _live(), [], threading.Event()
+
+    def collect(ev):
+        if ev.get("event") == "rules_changed":
+            changes.append({k: ev.get(k) for k in ("ref", "title", "old_hash", "new_hash")})
+        if on_event:
+            on_event(ev)
+
+    try:
+        res = live.sync_cycle(store, Http, venues, collect, stop)["venues"]
+    except KeyboardInterrupt:
+        stop.set()
+        return {v: {"seen": 0, "new": 0, "changed": 0, "changes": [], "skipped": 0, "seconds": 0.0, "partial": True, "error": "interrupted"} for v in venues}
+    for v, st in res.items():
+        st["changes"] = [c for c in changes if c["ref"].startswith(v + ":")]
+        if st.get("partial") and not st.get("error"):  # outage guard: tiny feed, nothing marked stale (a warning, not a failure)
+            st.pop("partial")
+            if on_warn:
+                on_warn(f"{v} returned far fewer markets than stored; not marking missing ones stale")
+        for note in (st.get("notes") or [])[:3]:
+            (on_warn or (lambda _m: None))(note)
+        if st.get("skipped") and on_warn:
+            on_warn(f"{st['skipped']} malformed {v} markets skipped")
+    return res
 
 
 # ------------------------------------------------------------------ the API
@@ -298,53 +369,51 @@ class Clause:
         return compare_payload(ma, mb, text)
 
     def check(self, a: str, b: str, live: bool = False) -> dict:
-        """SAFE only if a and b are the same contract with no material (high/medium) rule difference."""
+        """SAFE only if the pair is tradeable (registered) or passes every automatic gate (unregistered), with fresh data."""
         ma, _ = load(a, live, self.store)
         mb, _ = load(b, live, self.store)
-        diffs = compare_rules(ma, mb)
-        reasons: list[str] = []
-        pair = {ma["venue"]: ma, mb["venue"]: mb}
-        k, o = pair.get("kalshi"), (mb if ma["venue"] == "kalshi" else ma)
-        row, tier = None, None
-        if k is None or o is k or ma["venue"] == mb["venue"]:
+        ka, kb = _prep(self.store, ma["ref"]) or ma, _prep(self.store, mb["ref"]) or mb  # live fetches were just stored
+        now = datetime.now(timezone.utc)
+        row, reasons, notes, diffs = None, [], [], compare_rules(ka, kb)
+        k, o = (ka, kb) if ka["venue"] == "kalshi" else (kb, ka)
+        if k["venue"] != "kalshi" or o["venue"] == "kalshi":
             reasons.append("pairs are Kalshi vs another venue; these two are not")
+            tier = None
         else:
             row = self.store.get_match(match_mod.match_id(k["ref"], o["ref"]))
-            if row:
-                tier = _classify(row, k, o)
-                if row["status"] == "rejected":
-                    reasons.append("this pair was rejected as not the same event")
-                elif tier["tier"] in ("review", "rejected") and row["status"] == "confirmed":
-                    reasons += tier["reasons"] or ["confirmed pair needs review"]
-                tier = tier["tier"]
-                score = row["score"]
-            else:
-                found = match_mod.find_candidates([k], [o], min_score=SAFE_FLOOR, top_k=1)
-                score = found[0]["score"] if found else None
-            if score is None or score < SAFE_FLOOR:
-                reasons.append(f"these do not look like the same event (match score below {SAFE_FLOOR})")
-        for x in (ma, mb):
-            if (x.get("status") or "").lower() in _CLOSED:
-                reasons.append(f"{x['ref']} is not open (status {x.get('status')})")
-        reasons += [f"{d['code']}: {d['message']}" for d in diffs if d["severity"] in ("high", "medium")]
-        now = datetime.now(timezone.utc)
+            if not row:
+                found = match_mod.find_candidates([k], [o], min_score=0.5, top_k=1)
+                row = {"status": "candidate", "score": found[0]["score"] if found else None}
+            r = assess(row, k, o, now, check_fresh=not live)  # --live fetched seconds ago: no age gate
+            tier, diffs = r["tier"], r["differences"]
+            # SAFE means one thing everywhere: a confirmed, tradeable pair. A strict auto-match is a strong
+            # candidate but has not been vouched for, registered or not.
+            if tier == "strict":
+                reasons.append("unconfirmed: strict auto-match only; confirm with `clause match confirm <id> --by NAME`")
+                if not row.get("match_id"):
+                    notes.append("not in the registry yet: run `clause match run` first")
+            elif tier != "tradeable":
+                reasons += r["reasons"] or [f"pair is {tier}, not tradeable"]
+        res = {"match_id": row.get("match_id") if row else None}
         return envelope({
-            "verdict": "NOT_SAFE" if reasons else "SAFE", "safe": not reasons, "reasons": reasons,
-            "match_id": row["match_id"] if row else None, "tier": tier,
-            "a": _side(ma, ma["ref"], now), "b": _side(mb, mb["ref"], now), "differences": diffs,
+            "verdict": "NOT_SAFE" if reasons else "SAFE", "safe": not reasons, "reasons": reasons, "notes": notes,
+            **res, "tier": tier, "a": _side(ka, ka["ref"], now), "b": _side(kb, kb["ref"], now), "differences": diffs,
         })
 
     def pairs(self, tier: str = "tradeable", against: str | None = None, limit: int = 100) -> dict:
-        """Kalshi <-> other-venue pairs for the given tier, best score first, with both prices and their age."""
+        """Kalshi <-> other-venue pairs for the given tier, best score first (at most MAX_LIMIT).
+
+        tradeable looks at every confirmed pair; the other tiers at the SCAN_ROWS best-scoring matches."""
         if tier not in TIERS:
             raise ClauseError(f"--tier must be one of: {', '.join(TIERS)}")
         if limit < 1:
             raise ClauseError("--limit must be 1 or more")
+        limit = min(limit, MAX_LIMIT)
         venue = parse_venue(against) if against else None
         if venue == "kalshi":
             raise ClauseError("--against must be a non-Kalshi venue (poly or polyus)")
         now, items = datetime.now(timezone.utc), []
-        rows = self.store.list_matches("confirmed" if tier == "tradeable" else None, False, 0.0, 10_000_000)
+        rows = self.store.list_matches("confirmed", False, 0.0, 100_000) if tier == "tradeable" else self.store.list_matches(None, False, 0.0, SCAN_ROWS)
         for r in rows:
             if venue and not r["poly_ref"].startswith(venue + ":"):
                 continue
@@ -371,11 +440,7 @@ class Clause:
         if max_events is not None and max_events < 1:
             raise ClauseError("--max-events must be 1 or more")
         vs = [parse_venue(v) for v in venues] if venues else list(VENUES)
-        http, result = Http(), {}
-        for v in vs:
-            result[v] = sync_venue(self.store, http, v, max_events)
-            if result[v].get("error") == "interrupted":
-                break
+        result = run_sync(self.store, vs, max_events)
         errors = [f"{v}: {s['error']}" for v, s in result.items() if s.get("error")]
         return envelope({**result, "error": "; ".join(errors)} if errors else result)
 
@@ -418,8 +483,24 @@ def _live():
 
 # ------------------------------------------------------------------ connect: register `clause mcp` with an agent
 
-_SERVER = {"command": "clause", "args": ["mcp"]}
-_TOML = '[mcp_servers.clause]\ncommand = "clause"\nargs = ["mcp"]\n'
+try:
+    import tomllib
+except ImportError:  # Python 3.10: no TOML parser in the stdlib
+    tomllib = None
+
+
+def clause_command() -> str:
+    """Absolute path of this `clause` executable, so GUI apps without ~/.local/bin on PATH can still start it."""
+    found = shutil.which("clause")
+    if found:
+        return str(Path(found).resolve())
+    exe = Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0] else None
+    return str(exe) if exe and exe.name == "clause" and exe.exists() else "clause"
+
+
+def _ours(entry, cmd: str) -> bool:
+    """Is this existing `clause` entry an equivalent of what we would write?"""
+    return isinstance(entry, dict) and entry.get("args") == ["mcp"] and Path(str(entry.get("command", ""))).name == "clause"
 
 
 def _backup(path: Path) -> str | None:
@@ -431,57 +512,81 @@ def _backup(path: Path) -> str | None:
 
 
 def _write(path: Path, text: str) -> None:
+    """Atomic write that keeps the file's mode and follows a symlink to its target."""
+    path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
+    tmp.write_text(text, encoding="utf-8")
+    if path.exists():
+        shutil.copymode(path, tmp)
     tmp.replace(path)
 
 
-def connect(agent: str, print_only: bool = False, home: Path | None = None) -> dict:
-    """Register `clause mcp` with an agent. Idempotent; edits keep existing entries and back the file up first."""
+def connect(agent: str, print_only: bool = False, home: Path | None = None, force: bool = False) -> dict:
+    """Register `clause mcp` with an agent. Idempotent; edits keep existing entries and back the file up first.
+
+    A different, user-made `clause` entry is never overwritten unless force=True (Cursor only)."""
     agent = (agent or "").strip().lower()
     if agent not in AGENTS:
         raise ClauseError(f"unknown agent '{agent}' (use {', '.join(AGENTS)}; any other MCP agent: run `clause mcp` as a stdio server)")
-    home = home or Path.home()
+    cmd = clause_command()
     res: dict = {"agent": agent, "printed_only": print_only}
     if agent == "claude":
-        cmd = ["claude", "mcp", "add", "--scope", "user", "clause", "--", "clause", "mcp"]
-        res["command"] = " ".join(cmd)
+        argv = ["claude", "mcp", "add", "--scope", "user", "clause", "--", cmd, "mcp"]
+        res["command"] = " ".join(argv)
         if print_only:
             return envelope({**res, "action": "would_run"})
         if not shutil.which("claude"):
             raise ClauseError(f"the `claude` CLI is not on PATH; run this yourself: {res['command']}")
-        p = subprocess.run(cmd, capture_output=True, text=True)
+        p = subprocess.run(argv, capture_output=True, text=True)
         said = (p.stdout + p.stderr).strip()
         if p.returncode and "already exists" not in said:
             raise ClauseError(f"`{res['command']}` failed: {said or p.returncode}")
         return envelope({**res, "action": "unchanged" if p.returncode else "added"})
     if agent == "codex":
-        path = home / ".codex" / "config.toml"
-        res.update(path=str(path), config=_TOML)
-        text = path.read_text() if path.exists() else ""
-        if re.search(r'^\s*\[mcp_servers\.("clause"|clause)\]', text, re.M):
-            return envelope({**res, "action": "unchanged"})
+        path = (home / ".codex" if home else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")) / "config.toml"
+        block = f"[mcp_servers.clause]\ncommand = {json.dumps(cmd)}\nargs = [\"mcp\"]\n"
+        res.update(path=str(path), config=block)
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        if tomllib is None:
+            raise ClauseError(f"this Python can't parse TOML safely; add this to {path} by hand:\n{block}")
+        try:
+            existing = tomllib.loads(text).get("mcp_servers", {})
+        except tomllib.TOMLDecodeError as e:
+            raise ClauseError(f"{path} is not valid TOML ({e}); fix it, then re-run") from None
+        if isinstance(existing, dict) and "clause" in existing:
+            return envelope({**res, "action": "unchanged" if _ours(existing["clause"], cmd) else "exists_custom"})
+        new = text + ("\n" if text and not text.endswith("\n\n") else "") + block
+        try:
+            ok = tomllib.loads(new)["mcp_servers"]["clause"]["args"] == ["mcp"]
+        except (tomllib.TOMLDecodeError, KeyError, TypeError):
+            ok = False
+        if not ok:
+            raise ClauseError(f"can't add the clause entry to {path} without breaking it; add this by hand:\n{block}")
         if print_only:
             return envelope({**res, "action": "would_add"})
         res["backup"] = _backup(path)
-        _write(path, text + ("\n" if text and not text.endswith("\n\n") else "") + _TOML)
+        _write(path, new)
         return envelope({**res, "action": "added"})
-    path = home / ".cursor" / "mcp.json"
-    res.update(path=str(path), config=json.dumps({"mcpServers": {"clause": _SERVER}}, indent=2))
+    path = (home or Path.home()) / ".cursor" / "mcp.json"
+    entry = {"command": cmd, "args": ["mcp"]}
+    res.update(path=str(path), config=json.dumps({"mcpServers": {"clause": entry}}, indent=2))
     try:
-        cfg = json.loads(path.read_text()) if path.exists() and path.read_text().strip() else {}
-        servers = cfg.setdefault("mcpServers", {})
-        if not isinstance(cfg, dict) or not isinstance(servers, dict):
-            raise ValueError("unexpected structure")
+        raw = path.read_text(encoding="utf-8") if path.exists() else ""
+        cfg = json.loads(raw) if raw.strip() else {}
+        servers = cfg.get("mcpServers", {}) if isinstance(cfg, dict) else None
+        if not isinstance(servers, dict):
+            raise ValueError("expected an object with an \"mcpServers\" object")
     except ValueError as e:
         raise ClauseError(f"{path} is not valid JSON for Cursor ({e}); fix or move it, then re-run") from None
-    if servers.get("clause") == _SERVER:
+    if "clause" in servers and not force:
+        return envelope({**res, "action": "unchanged" if _ours(servers["clause"], cmd) else "exists_custom"})
+    if servers.get("clause") == entry:
         return envelope({**res, "action": "unchanged"})
     action = "updated" if "clause" in servers else "added"
     if print_only:
         return envelope({**res, "action": "would_" + ("update" if action == "updated" else "add")})
     res["backup"] = _backup(path)
-    servers["clause"] = _SERVER
-    _write(path, json.dumps(cfg, indent=2) + "\n")
+    cfg["mcpServers"] = {**servers, "clause": entry}
+    _write(path, json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
     return envelope({**res, "action": action})

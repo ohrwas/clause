@@ -189,10 +189,12 @@ def _tier_of(cli, ref, *extra):
     return found[0] if found else None
 
 
-@pending("precision")
 def test_pair_is_candidate_before_confirmation(cli, paired):
     p = _tier_of(cli, U_REF)
-    assert p is not None and p["tier"] == "candidate"
+    # An unconfirmed pair is never tradeable. If it passes every automatic gate it is "strict" (worth confirming);
+    # otherwise candidate/review with reasons.
+    assert p is not None and p["tier"] != "tradeable"
+    assert p["tier"] == "strict" or (p["tier"] in ("candidate", "review") and p["reasons"])
 
 
 def test_unconfirmed_pair_is_not_in_tradeable(cli, paired):
@@ -200,7 +202,6 @@ def test_unconfirmed_pair_is_not_in_tradeable(cli, paired):
     assert items(j) == []
 
 
-@pending("precision")
 def test_confirmed_identical_rules_pair_is_tradeable(cli, paired):
     cli("match", "confirm", paired, "--by", "tester", expect=0)
     p = _tier_of(cli, U_REF)
@@ -239,7 +240,6 @@ def test_rule_edit_on_kalshi_demotes_to_review(cli, us, paired):
     assert p["tier"] == "review"
 
 
-@pending("precision")
 def test_reconfirm_after_edit_restores_tradeable(cli, us, paired):
     cli("match", "confirm", paired, "--by", "tester", expect=0)
     us.polyus_markets = [polyus_market(rules=POLY_RULES + " Extra wording.")]
@@ -248,9 +248,19 @@ def test_reconfirm_after_edit_restores_tradeable(cli, us, paired):
     assert _tier_of(cli, U_REF) is not None
 
 
-def test_pair_with_closed_market_is_not_tradeable(cli, us, paired):
+def test_pair_with_closed_market_is_not_tradeable(cli, us, paired, monkeypatch):
+    # timestamps have 1s resolution; a fake clock keeps "seen before this sync" distinguishable in a fast test
+    from datetime import datetime, timedelta, timezone
+    tick = {"n": 0}
+
+    def fake_now():
+        tick["n"] += 1
+        return (datetime(2030, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=tick["n"])).isoformat()
+
+    for mod in ("clause.store", "clause.api", "clause.live"):
+        monkeypatch.setattr(f"{mod}.now_iso", fake_now)
     cli("match", "confirm", paired, "--by", "tester", expect=0)
-    us.polyus_markets = []  # market vanished from the open feed -> stale
+    us.polyus_markets = [polyus_market(slug="other-market", question="Something else entirely?")]  # ours left the open feed -> stale
     cli("sync", "--venue", "polyus", expect=0)
     assert items(cli("pairs", "--json", expect=0).json()) == []
 
@@ -287,8 +297,17 @@ def test_pairs_against_filter(cli, us, paired):
 # ------------------------------------------------------------------ check
 
 
+def _confirm(cli, k, o, against):
+    """SAFE requires a confirmed pair: register it, then vouch for it."""
+    from clause.match import match_id
+    cli("match", "run", "--against", against, "--min-score", "0.5", expect=0)
+    cli("match", "confirm", match_id(k, o), "--by", "tester", expect=0)
+
+
 def test_check_safe_exits_0(cli, us):
     cli("sync", expect=0)
+    cli("check", K_REF, U_REF, expect=1)  # unconfirmed -> NOT SAFE
+    _confirm(cli, K_REF, U_REF, "polyus")
     r = cli("check", K_REF, U_REF, "--json", expect=0)
     j = r.json()
     assert j["schema_version"] == 1 and j["verdict"] == "SAFE"
@@ -307,6 +326,7 @@ def test_check_not_safe_exits_1_with_reasons(cli, us):
 
 def test_check_human_output_names_verdict(cli, us):
     cli("sync", expect=0)
+    _confirm(cli, K_REF, U_REF, "polyus")
     assert "SAFE" in cli("check", K_REF, U_REF, expect=0).output
 
 
@@ -335,7 +355,6 @@ def test_check_demoted_pair_after_edit_is_not_safe(cli, us, paired):
     cli("check", K_REF, U_REF, "--json", expect=1)
 
 
-@pending("precision")
 def test_check_against_confirmed_pair_requires_current_hashes(cli, us, paired):
     cli("match", "confirm", paired, "--by", "tester", expect=0)
     r = cli("check", K_REF, U_REF, "--json", expect=0)

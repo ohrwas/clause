@@ -1,98 +1,157 @@
 # clause
 
-**Read the fine print on prediction markets.** `clause` is a CLI that:
+**Read the fine print on prediction markets, and know which Kalshi ↔ Polymarket pairs are actually the same bet.**
 
-- parses Kalshi and Polymarket resolution rules
+`clause` is a free, read-only CLI for traders, arb bots and AI agents. It:
+
+- parses resolution rules on **Kalshi, Polymarket and Polymarket US**
 - flags ambiguous wording
-- records every rule change
-- keeps a registry of matching markets across the two venues, flagging pairs whose rules differ.
+- catches rule edits within about a minute
+- keeps a registry of cross-venue pairs, with a **tradeable** tier that bots can act on.
 
-It is read-only and free, and needs no API keys: it uses each venue's public market-data endpoints. Snapshots are stored locally in SQLite at `~/.clause/clause.db`. Every command takes `--json`, so agents and scripts can call it directly.
+It needs no API keys or accounts and doesn't trade.
 
-## Install
+## Setup (one step)
 
 ```bash
-uv tool install git+https://github.com/<you>/clause   # or: pipx install .
+uv tool install clause-cli        # or: pipx install clause-cli
 ```
 
-The PyPI package name is `clause-cli` and the command is `clause`.
-
-## 60-second tour
+**Connect your AI agent** (one more step, optional):
 
 ```bash
-clause rules poly:xi-jinping-out-before-2027        # facts + ambiguity flags, live (no sync needed)
-clause sync                                          # snapshot every open market (~5 min first time, ~1-2 min after)
+clause connect claude    # Claude Code
+clause connect codex     # OpenAI Codex
+clause connect cursor    # Cursor
+```
+
+Any other agent that speaks MCP: point it at the stdio command `clause mcp`. Use `clause connect <agent> --print` to see what would change before anything is written. Existing config files are backed up first, and running it twice is safe.
+
+## Quickstart
+
+```bash
+clause sync                                       # 1. snapshot every open market (~5 min first time, then ~45 s)
+clause pairs                                      # 2. pairs that are safe to trade across venues
+clause check kalshi:TICKER polyus:slug.side       # 3. SAFE (exit 0) only for a confirmed, tradeable pair; else NOT SAFE (exit 1) + reasons
+```
+
+More:
+
+```bash
+clause rules polyus:aec-nba-orl-was-2026-11-28.orl   # one market's facts + ambiguity flags (works with no sync)
 clause flags --limit 20                              # biggest markets with risky rules
-clause flags --flag ANNOUNCE_VS_OCCUR                # MicroStrategy-style timing risk
-clause changes --since 24h                           # rules that changed since the last sync
-clause diff poly:some-market                         # what changed, sentence by sentence
-clause match run --query bitcoin                     # find Kalshi <-> Polymarket pairs
-clause match list --differ-only                      # pairs whose rules don't line up
-clause diff kalshi:TICKER poly:slug --text           # side-by-side rules comparison
-clause watch add poly:some-market && clause watch run --interval 300   # JSONL alert on any rule edit
+clause match run --against polyus                    # find Kalshi <-> Polymarket US pairs
+clause match show <match_id>                         # both rules side by side + a confirm token
+clause match confirm <match_id> --by alice --expect <token>   # vouch for exactly what you read -> tradeable
+clause sync --loop                                   # stay current: re-sync every ~60 s, JSONL events on stdout
+clause watch run --pairs                             # poll the markets in confirmed pairs every 60 s
 ```
 
-## Commands
+Market refs look like `kalshi:TICKER`, `poly:slug`, `polyus:slug` or `polyus:slug.side`. Polymarket and Polymarket US URLs work too. Polymarket US two-sided markets (moneylines, spreads, totals) get one ref per side, e.g. `polyus:aec-nba-orl-was-2026-11-28.orl`.
 
-| Command | What it does |
+## For bots
+
+**Tiers** (`clause pairs --tier ...`):
+
+| Tier | Meaning |
 |---|---|
-| `rules <ref>` | Pulls out dates, times, timezone, sources and thresholds, and adds ambiguity flags and a risk score from 0 to 100. Fetches live if the market isn't in the snapshot. |
-| `sync` | Snapshots every open market and records a change whenever a market's rules text moves. Markets that leave the open feed are marked stale and hidden from `search`, `flags` and `match`. |
-| `search <text>` | Finds market refs in the local snapshot. |
-| `flags` | Scans the snapshot for risky rules. Filter with `--flag`, `--min-score`, `--venue` and `--query`. |
-| `diff <ref>` | Shows a market's rules history. Reverts (A → B → A) are kept. |
-| `diff <a> <b>` | Compares two markets and lists the rule differences shown below. |
-| `changes` | Lists rule changes detected by `sync` and `watch`. |
-| `watch add/remove/list/run` | Polls a watchlist and prints one JSON line per event (`rules_changed` or `error`). It keeps going if one market fails. |
-| `match run/list/show/confirm/reject/export` | Builds the cross-venue registry and exports it as JSON. Confirm and reject labels survive later runs. |
-| `status` | Shows the store path and counts. |
+| `tradeable` | **Confirmed by a person or agent you trust**, passes every strict gate, both markets are open, and **neither side's rules have changed since confirmation**. A rule edit on either side drops the pair out of this tier automatically. |
+| `strict` | Passes every automatic gate but is not yet confirmed. Measured precision is 491/491 on labelled data (95% lower bound 99.2%). These are the pairs worth confirming first. |
+| `review` | Needs a human: unconfirmed, or confirmed but its rules changed or its snapshot is missing. |
+| `candidate` | Looks similar, but at least one gate fails. Do not trade it. |
 
-Market refs look like `kalshi:TICKER`, `poly:market-slug`, or a `polymarket.com/event/...` URL. A URL for a multi-market event lists that event's market slugs so you can pick one.
+**Strict gates:**
+- match score is at least 0.80
+- no high or medium rule difference
+- no strict-vs-inclusive threshold mismatch
+- the same comparator kind on numeric contracts
+- rules text on both sides
+- the side is identifiable
+
+**`check` SAFE means exactly one thing:** the pair is `tradeable`. Strict but unconfirmed pairs return NOT SAFE, with the reason "unconfirmed".
+
+**Confirming safely:**
+- `match confirm` refuses when the current rules carry any high or medium difference.
+- With `--expect <token>` (the token comes from `match show`), it also refuses if either side's rules changed after you read them.
+- Pairs older than 5 minutes without a sync drop to `review`. Keep `clause sync --loop` running, or use `check --live`.
+
+**Honest precision:** across *all* candidates at the default 0.75 threshold, precision measured on never-before-seen samples is about 94–97%. Each fresh sample turns up a few new kinds of mismatch. **That is why bots should trade only `tradeable` pairs**: automatic gates plus a confirmation, re-checked on every rule change.
+
+**Output contract:**
+- Every `--json` output is an object with `"schema_version": 1`.
+- Lists come as `{"schema_version":1,"items":[...]}` and errors as `{"schema_version":1,"error":"..."}`.
+- The schema is in [`src/clause/schema.json`](src/clause/schema.json).
+- `schema_version` only changes on breaking changes.
+
+**Exit codes:**
+- `check`: 0 SAFE, 1 NOT SAFE, 2 couldn't check.
+- Everything else: 0 OK, 1 error, 2 bad usage, 130 interrupted.
+
+**Python:**
+
+```python
+from clause import Clause, ClauseError
+c = Clause()                                   # same DB as the CLI (~/.clause/clause.db, or CLAUSE_DB)
+c.check("kalshi:KXNBAGAME-26NOV28ORLWAS-ORL", "polyus:aec-nba-orl-was-2026-11-28.orl")["verdict"]  # "SAFE" once confirmed
+for p in c.pairs(tier="tradeable")["items"]:
+    print(p["kalshi"]["ref"], p["other"]["ref"], p["gap"])
+for event in c.watch(["kalshi:TICKER"], interval=60):   # rules_changed / pair_demoted / error / heartbeat
+    ...
+```
+
+Methods: `rules`, `compare`, `check`, `pairs`, `search`, `changes`, `sync`, `watch`. They return the same dicts as `--json`.
+
+**Live events** come from `sync --loop` and `watch run`, one JSON object per line. Each has `schema_version`, `event` and `at`:
+
+| Event | Key fields |
+|---|---|
+| `rules_changed` | ref, title, url, sentence diff, flags |
+| `pair_demoted` | match_id, side, reason |
+| `market_closed` | |
+| `error` | |
+| `heartbeat` | |
+| `cycle_done` | per-venue timings |
+
+**Detection latency (measured):**
+- A full re-sync of all three venues takes about 45 s, so a rule edit on any open market surfaces within about a minute.
+- Markets in confirmed pairs are re-checked every 60 s by `watch run --pairs`.
 
 ## Ambiguity flags (`rules`, `flags`)
 
 | Code | Severity | Meaning |
 |---|---|---|
-| `ANNOUNCE_VS_OCCUR` | high | The rules require that something "is announced/reported/disclosed" by a deadline but never say whether the event itself must happen by then. This is the failure behind the MicroStrategy dispute in May 2026. |
-| `DISCRETION` | high / low | High: the venue's own judgment decides the outcome. Low: discretion only over edge cases such as a fair price, a data error or a replacement source. |
-| `NO_TIMEZONE` | medium | Gives a time of day without a timezone. |
-| `NO_SOURCE` | medium | No resolution source is named. |
-| `CLARIFICATION` | medium | A dated clarification was added to the rules after launch. |
-| `CREDIBLE_REPORTING` | low | Resolves on "consensus of credible reporting" instead of a named source. This is Polymarket's default wording. |
-| `RANGE_INCLUSIVITY` | low | Says "between A and B" without saying whether the endpoints count. |
-| `VAGUE_TERMS` | low | Relies on judgment language such as "in its judgment" or "deems appropriate". |
+| `ANNOUNCE_VS_OCCUR` | high | Requires that something "is announced/reported" by a deadline, but never says whether the event itself must happen by then. This is the failure behind the MicroStrategy dispute. |
+| `DISCRETION` | high / low | High: the venue's own judgment decides the outcome. Low: discretion only over edge cases. |
+| `NO_TIMEZONE` | medium | A time of day without a timezone. |
+| `NO_SOURCE` | medium | No resolution source named. |
+| `CLARIFICATION` | medium | A dated clarification was added after launch. |
+| `CREDIBLE_REPORTING` | low | Resolves on "consensus of credible reporting" (Polymarket's default wording). |
+| `RANGE_INCLUSIVITY` | low | "Between A and B" without saying whether the endpoints count. |
+| `VAGUE_TERMS` | low | Judgment language such as "in its judgment". |
 | `FALLBACK_PRICE` | info | Edge cases settle at a fair price instead of Yes or No. |
 
-The risk score adds 30 per high flag, 15 per medium and 5 per low, capped at 100. A score of 30 or more means you should read the rules before trading. On a full sync, about 0.1% of markets score that high.
+The risk score adds 30 per high flag, 15 per medium flag and 5 per low flag, capped at 100. A score of 30 or more means: read the rules before trading.
 
-## Cross-venue differences (`diff a b`, `match`)
+## Cross-venue differences (`check`, `diff a b`, `match`)
 
 | Code | Severity | Meaning |
 |---|---|---|
-| `THRESHOLD_DIFF` | high | The headline numbers differ ($100k vs $105k). |
-| `COMPARATOR_DIFF` | high | One contract is above, below or exact where the other isn't ("above 4.3%" vs "4.3%"). |
-| `YEAR_DIFF` | high | The titles name different years ("before 2027" vs "before 2030"). |
-| `SCOPE_DIFF` | high | Different city, day, chart, office or stage, e.g. NYC vs Philadelphia, or nominee vs VP. |
-| `SIDE_DIFF` | high | The opposite team on a spread, or a reversed exact score. |
-| `CLOSE_TIME_DIFF` | medium/high | Close times are more than a day apart. |
-| `SOURCE_DIFF` | medium/low | The resolution sources share nothing, e.g. Trading Economics vs Statistics Canada. |
-| `TIMEZONE_DIFF` | medium | The deadlines are in different timezones. ET, EST and Eastern Time count as the same zone. |
+| `THRESHOLD_DIFF` | high | Different headline numbers. |
+| `COMPARATOR_DIFF` | high | Above, below or exact on one side but not the other. |
+| `YEAR_DIFF` | high | Different years. |
+| `SCOPE_DIFF` | high | Different city, day, office, stat or contract type. |
+| `SIDE_DIFF` | high | The opposite team, or a reversed score. |
+| `CLOSE_TIME_DIFF` | high / low | High above 30 days. Smaller gaps are normal, because venues stamp close days after the event. |
+| `SOURCE_DIFF` | medium / low | Different resolution sources. |
+| `TIMEZONE_DIFF` | medium | Different timezones (ET, EST and Eastern count as the same). |
 | `ASYMMETRIC_RISK` | medium | Only one side carries a high or medium ambiguity flag. |
-| `INCLUSIVITY_DIFF` | low | Strict vs inclusive threshold ("above 0.7%" vs "0.7% or higher"). |
-
-A pair with any high difference is **not** a safe arbitrage pair.
-
-**Match precision.** This was measured on 374 hand-labelled pairs; the labels are in `tests/fixtures/match_labels.jsonl` and checked by `tests/test_match_eval.py`. At the default `--min-score 0.75`, about 96% of candidates are the same contract and recall is about 93%. Precision is lowest, about 81%, in the 0.75–0.80 band. Always check a pair before relying on it: run `match show`, then `match confirm` or `match reject`.
-
-## Errors and exit codes
-
-- **Exit codes:** `0` OK, `1` user, venue or database error, `2` bad command usage, `130` interrupted.
-- **Error output:** errors are a single line. In `--json` mode they are `{"error": "..."}` on stdout. Set `CLAUSE_DEBUG=1` to see tracebacks.
-- **Interrupted sync:** if `sync` fails partway through a venue, it keeps everything already fetched, marks that venue `"partial": true`, and exits 1.
+| `INCLUSIVITY_DIFF` | low | "Above 0.7%" vs "0.7% or higher". |
 
 ## Limits
 
-- Rule history starts on your first `sync`. Edits made before that can't be seen, because neither venue publishes rule history.
-- A full sync stores about 370k markets and uses about 800 MB of disk. The first sync takes about 5 minutes; later syncs take 1–2 minutes because unchanged markets are cheap to refresh.
-- Flags and matching are deterministic heuristics. They point you to rules worth reading, but they don't replace reading them.
-- This is not financial advice, and it never trades.
+- **Rule history starts on your first `sync`.** Neither venue publishes past rule versions.
+- **Polymarket US coverage:** pairs are found only for games where both venues use the same team codes. That's about 1 in 10 Polymarket US games today. Futures and props match through their text.
+- **International Polymarket two-outcome moneylines never reach `strict`,** because clause can't tell which token is "Yes".
+- **Disk and sync time:** a full snapshot holds about 450k markets and takes about 1 GB of disk. The first sync takes about 5 minutes.
+- **Flags and matching are deterministic heuristics:** they point you to what to read and don't replace reading it.
+- **Not financial advice.** clause never trades.

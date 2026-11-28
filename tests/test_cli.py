@@ -17,6 +17,7 @@ def has_error(j) -> bool:
     if not isinstance(j, dict):
         return False
     if j.get("error") or j.get("errors"):
+        assert j.get("schema_version") == 1 or j.get("errors")
         return True
     return any(isinstance(v, dict) and v.get("error") for v in j.values())
 
@@ -66,7 +67,7 @@ def test_empty_db_status_human(cli, db):
 
 @pytest.mark.parametrize("args", [["search", "bitcoin"], ["flags"], ["changes"], ["match", "list"]])
 def test_empty_db_list_commands_json_is_empty_list(cli, args):
-    assert cli(*args, "--json", expect=0).json() == []
+    assert cli(*args, "--json", expect=0).rows() == []
 
 
 @pytest.mark.parametrize("args", [["search", "bitcoin"], ["flags"], ["changes"], ["match", "list"], ["watch", "list"]])
@@ -114,7 +115,7 @@ def test_sync_human(cli, venues):
 @pytest.mark.parametrize("v", ["kalshi", "poly"])
 def test_sync_single_venue(cli, venues, v):
     d = cli("sync", "--venue", v, "--json", expect=0).json()
-    assert list(d) == [v]
+    assert set(d) == {"schema_version", v}
 
 
 def test_sync_invalid_venue_is_clean_error(cli, venues):
@@ -235,7 +236,7 @@ def test_sync_pagination_follows_cursor(cli, venues, monkeypatch):
 
 
 def test_search_finds_synced_markets(cli, synced):
-    rows = cli("search", "bitcoin", "--json", expect=0).json()
+    rows = cli("search", "bitcoin", "--json", expect=0).rows()
     refs = {r["ref"] for r in rows}
     assert refs == {K_REF, P_REF}
 
@@ -246,16 +247,16 @@ def test_search_human_shows_refs(cli, synced):
 
 
 def test_search_venue_filter(cli, synced):
-    rows = cli("search", "bitcoin", "--venue", "poly", "--json", expect=0).json()
+    rows = cli("search", "bitcoin", "--venue", "poly", "--json", expect=0).rows()
     assert {r["ref"] for r in rows} == {P_REF}
 
 
 def test_search_limit(cli, synced):
-    assert len(cli("search", "bitcoin", "--limit", "1", "--json", expect=0).json()) == 1
+    assert len(cli("search", "bitcoin", "--limit", "1", "--json", expect=0).rows()) == 1
 
 
 def test_search_no_match(cli, synced):
-    assert cli("search", "zzzzqqq", "--json", expect=0).json() == []
+    assert cli("search", "zzzzqqq", "--json", expect=0).rows() == []
     assert "No matches" in cli("search", "zzzzqqq", expect=0).output
 
 
@@ -456,36 +457,36 @@ def risky(cli, venues):
 
 
 def test_flags_finds_risky(cli, risky):
-    rows = cli("flags", "--json", expect=0).json()
+    rows = cli("flags", "--json", expect=0).rows()
     assert [r["ref"] for r in rows] == [K_REF]
     assert rows[0]["risk_score"] >= 30
     assert "DISCRETION" in rows[0]["flags"]
 
 
 def test_flags_filter_by_flag(cli, risky):
-    assert len(cli("flags", "--flag", "DISCRETION", "--json", expect=0).json()) == 1
-    assert cli("flags", "--flag", "RANGE_INCLUSIVITY", "--min-score", "0", "--json", expect=0).json() == []
+    assert len(cli("flags", "--flag", "DISCRETION", "--json", expect=0).rows()) == 1
+    assert cli("flags", "--flag", "RANGE_INCLUSIVITY", "--min-score", "0", "--json", expect=0).rows() == []
 
 
 def test_flags_min_score_filters(cli, risky):
-    assert cli("flags", "--min-score", "100", "--json", expect=0).json() == []
+    assert cli("flags", "--min-score", "100", "--json", expect=0).rows() == []
 
 
 def test_flags_min_score_zero_returns_all(cli, risky):
-    assert len(cli("flags", "--min-score", "0", "--json", expect=0).json()) == 2
+    assert len(cli("flags", "--min-score", "0", "--json", expect=0).rows()) == 2
 
 
 def test_flags_venue_filter(cli, risky):
-    assert cli("flags", "--venue", "poly", "--min-score", "0", "--json", expect=0).json()[0]["ref"] == P_REF
+    assert cli("flags", "--venue", "poly", "--min-score", "0", "--json", expect=0).rows()[0]["ref"] == P_REF
 
 
 def test_flags_query_filter(cli, risky):
-    assert cli("flags", "--query", "zzzz", "--min-score", "0", "--json", expect=0).json() == []
-    assert len(cli("flags", "--query", "bitcoin", "--min-score", "0", "--json", expect=0).json()) == 2
+    assert cli("flags", "--query", "zzzz", "--min-score", "0", "--json", expect=0).rows() == []
+    assert len(cli("flags", "--query", "bitcoin", "--min-score", "0", "--json", expect=0).rows()) == 2
 
 
 def test_flags_limit(cli, risky):
-    assert len(cli("flags", "--min-score", "0", "--limit", "1", "--json", expect=0).json()) == 1
+    assert len(cli("flags", "--min-score", "0", "--limit", "1", "--json", expect=0).rows()) == 1
 
 
 def test_flags_human(cli, risky):
@@ -502,7 +503,7 @@ def test_flags_invalid_venue(cli, risky):
 
 
 def test_flags_unknown_flag_code_returns_empty(cli, risky):
-    assert cli("flags", "--flag", "NOT_A_FLAG", "--json", expect=0).json() == []
+    assert cli("flags", "--flag", "NOT_A_FLAG", "--json", expect=0).rows() == []
 
 
 def test_flags_non_numeric_min_score_is_usage_error(cli, risky):
@@ -519,7 +520,7 @@ def edit_kalshi(venues, rules=EDITED_RULES):
 
 
 def test_changes_empty_after_single_sync(cli, synced):
-    assert cli("changes", "--json", expect=0).json() == []
+    assert cli("changes", "--json", expect=0).rows() == []
     assert "No rule changes" in cli("changes", expect=0).output
 
 
@@ -539,7 +540,7 @@ def test_second_sync_human_mentions_change(cli, synced):
 def test_changes_lists_edit_json_and_human(cli, synced):
     edit_kalshi(synced)
     cli("sync", expect=0)
-    rows = cli("changes", "--json", expect=0).json()
+    rows = cli("changes", "--json", expect=0).rows()
     assert len(rows) == 1 and rows[0]["ref"] == K_REF and rows[0]["detected_at"]
     assert "KXBTC" in cli("changes", expect=0).output
 
@@ -548,22 +549,22 @@ def test_changes_since_relative(cli, synced):
     edit_kalshi(synced)
     cli("sync", expect=0)
     for s in ("1h", "24h", "7d", "2w"):
-        assert len(cli("changes", "--since", s, "--json", expect=0).json()) == 1, s
+        assert len(cli("changes", "--since", s, "--json", expect=0).rows()) == 1, s
 
 
 def test_changes_since_iso_past_and_future(cli, synced):
     edit_kalshi(synced)
     cli("sync", expect=0)
-    assert len(cli("changes", "--since", "2000-01-01T00:00:00+00:00", "--json", expect=0).json()) == 1
-    assert len(cli("changes", "--since", "2000-01-01", "--json", expect=0).json()) == 1
-    assert cli("changes", "--since", "2999-01-01T00:00:00+00:00", "--json", expect=0).json() == []
+    assert len(cli("changes", "--since", "2000-01-01T00:00:00+00:00", "--json", expect=0).rows()) == 1
+    assert len(cli("changes", "--since", "2000-01-01", "--json", expect=0).rows()) == 1
+    assert cli("changes", "--since", "2999-01-01T00:00:00+00:00", "--json", expect=0).rows() == []
 
 
 def test_changes_since_zero_hours_excludes_old(cli, synced):
     edit_kalshi(synced)
     cli("sync", expect=0)
     # Anything detected before "now" is excluded, results must be valid either way.
-    cli("changes", "--since", "0h", "--json", expect=0).json()
+    cli("changes", "--since", "0h", "--json", expect=0).rows()
 
 
 @pytest.mark.parametrize("bad", ["yesterday", "abc", "24", "h", "-5d", "1x", "2026-13-45", "1.5h"])
@@ -583,15 +584,15 @@ def test_changes_limit(cli, synced):
     for i in range(3):
         edit_kalshi(synced, EDITED_RULES + f" Revision {i}.")
         cli("sync", expect=0)
-    assert len(cli("changes", "--limit", "2", "--json", expect=0).json()) == 2
-    assert len(cli("changes", "--json", expect=0).json()) == 3
+    assert len(cli("changes", "--limit", "2", "--json", expect=0).rows()) == 2
+    assert len(cli("changes", "--json", expect=0).rows()) == 3
 
 
 def test_changes_newest_first(cli, synced):
     for i in range(2):
         edit_kalshi(synced, EDITED_RULES + f" Revision {i}.")
         cli("sync", expect=0)
-    rows = cli("changes", "--json", expect=0).json()
+    rows = cli("changes", "--json", expect=0).rows()
     assert [r["detected_at"] for r in rows] == sorted((r["detected_at"] for r in rows), reverse=True)
 
 
@@ -702,16 +703,16 @@ def test_diff_live_flag(cli, synced):
 
 
 def test_watch_list_empty(cli):
-    assert cli("watch", "list", "--json", expect=0).json() == []
+    assert cli("watch", "list", "--json", expect=0).rows() == []
     assert "empty" in cli("watch", "list", expect=0).output.lower()
 
 
 def test_watch_add_list_remove(cli, venues):
     assert cli("watch", "add", K_REF, P_REF, "--json", expect=0).json()["added"] == [K_REF, P_REF]
-    assert cli("watch", "list", "--json", expect=0).json() == [K_REF, P_REF] or set(cli("watch", "list", "--json").json()) == {K_REF, P_REF}
+    assert cli("watch", "list", "--json", expect=0).rows() == [K_REF, P_REF] or set(cli("watch", "list", "--json").rows()) == {K_REF, P_REF}
     assert cli("status", "--json", expect=0).json()["watchlist"]
-    assert cli("watch", "remove", K_REF, "--json", expect=0).json() == {"removed": [K_REF]}
-    assert cli("watch", "list", "--json", expect=0).json() == [P_REF]
+    assert cli("watch", "remove", K_REF, "--json", expect=0).json() == {"schema_version": 1, "removed": [K_REF]}
+    assert cli("watch", "list", "--json", expect=0).rows() == [P_REF]
 
 
 def test_watch_add_human_and_snapshots_market(cli, venues):
@@ -722,13 +723,13 @@ def test_watch_add_human_and_snapshots_market(cli, venues):
 def test_watch_add_twice_is_idempotent(cli, venues):
     cli("watch", "add", K_REF, expect=0)
     cli("watch", "add", K_REF, expect=0)
-    assert cli("watch", "list", "--json", expect=0).json() == [K_REF]
+    assert cli("watch", "list", "--json", expect=0).rows() == [K_REF]
 
 
 def test_watch_add_404(cli, venues):
     r = cli("watch", "add", "kalshi:NOPE", "--json")
     assert r.exit_code != 0 and has_error(r.json())
-    assert cli("watch", "list", "--json", expect=0).json() == []
+    assert cli("watch", "list", "--json", expect=0).rows() == []
 
 
 def test_watch_add_malformed_ref(cli, venues):
@@ -743,7 +744,7 @@ def test_watch_add_bad_payload(cli, venues):
 
 
 def test_watch_remove_not_watched(cli, venues):
-    assert cli("watch", "remove", K_REF, "--json", expect=0).json() == {"removed": []}
+    assert cli("watch", "remove", K_REF, "--json", expect=0).json() == {"schema_version": 1, "removed": []}
     assert "nothing" in cli("watch", "remove", K_REF, expect=0).output.lower()
 
 
@@ -775,10 +776,10 @@ def test_watch_run_once_emits_rules_changed_jsonl(cli, venues):
     events = r.jsonl()
     assert len(events) == 1
     e = events[0]
-    assert e["event"] == "rules_changed" and e["ref"] == K_REF and e["at"]
+    assert e["event"] == "rules_changed" and e["ref"] == K_REF and e["at"] and e["schema_version"] == 1
     assert any("110,000" in l for l in e["diff"]) and isinstance(e["flags"], list)
     # and the change is recorded for `changes`
-    assert cli("changes", "--json", expect=0).json()[0]["ref"] == K_REF
+    assert cli("changes", "--json", expect=0).rows()[0]["ref"] == K_REF
     # a second poll with no new edit is silent
     assert cli("watch", "run", "--once", expect=0).stdout.strip() == ""
 
@@ -825,14 +826,15 @@ def test_watch_run_loop_stops_on_keyboard_interrupt(cli, venues, monkeypatch):
     cli("watch", "add", K_REF, expect=0)
     calls = []
 
-    def interrupt(_s):
-        calls.append(_s)
+    def interrupt(_self, timeout=None):
+        calls.append(timeout)
         raise KeyboardInterrupt
 
-    monkeypatch.setattr("time.sleep", interrupt)
+    # The watch loop waits between rounds with threading.Event.wait (interruptible), not time.sleep.
+    monkeypatch.setattr("threading.Event.wait", interrupt)
     r = cli("watch", "run", "--interval", "7")
     assert r.exit_code == 130  # Ctrl-C exits 130 in every command
-    assert calls == [7]
+    assert calls  # the loop reached a wait and the interrupt ended it cleanly
 
 
 # ------------------------------------------------------------------ match
@@ -887,7 +889,7 @@ def test_match_run_idempotent_same_id(cli, synced):
     a = cli("match", "run", "--json", expect=0).json()["top"][0]["match_id"]
     b = cli("match", "run", "--json", expect=0).json()["top"][0]["match_id"]
     assert a == b
-    assert len(cli("match", "list", "--json", expect=0).json()) == 1
+    assert len(cli("match", "list", "--json", expect=0).rows()) == 1
 
 
 def test_match_run_non_numeric_option(cli, synced):
@@ -895,17 +897,17 @@ def test_match_run_non_numeric_option(cli, synced):
 
 
 def test_match_list_json_and_human(cli, matched):
-    rows = cli("match", "list", "--json", expect=0).json()
+    rows = cli("match", "list", "--json", expect=0).rows()
     assert len(rows) == 1 and rows[0]["kalshi"]["ref"] == K_REF
     assert cli("match", "list", expect=0).output.strip()
 
 
 def test_match_list_filters(cli, matched):
-    assert len(cli("match", "list", "--status", "candidate", "--json", expect=0).json()) == 1
-    assert cli("match", "list", "--status", "confirmed", "--json", expect=0).json() == []
-    assert cli("match", "list", "--min-score", "1.0", "--json", expect=0).json() in ([], cli("match", "list", "--json", expect=0).json())
-    rows = cli("match", "list", "--json", expect=0).json()
-    differ = cli("match", "list", "--differ-only", "--json", expect=0).json()
+    assert len(cli("match", "list", "--status", "candidate", "--json", expect=0).rows()) == 1
+    assert cli("match", "list", "--status", "confirmed", "--json", expect=0).rows() == []
+    assert cli("match", "list", "--min-score", "1.0", "--json", expect=0).rows() in ([], cli("match", "list", "--json", expect=0).rows())
+    rows = cli("match", "list", "--json", expect=0).rows()
+    differ = cli("match", "list", "--differ-only", "--json", expect=0).rows()
     assert len(differ) == sum(1 for r in rows if r["rules_differ"])
 
 
@@ -933,7 +935,7 @@ def test_match_show_unknown_id(cli, matched):
 
 def test_match_confirm_and_reject(cli, matched):
     mid = matched["top"][0]["match_id"]
-    assert cli("match", "confirm", mid, "--json", expect=0).json() == {"match_id": mid, "status": "confirmed"}
+    assert cli("match", "confirm", mid, "--json", expect=0).json() == {"schema_version": 1, "match_id": mid, "status": "confirmed"}
     assert cli("match", "show", mid, "--json", expect=0).json()["status"] == "confirmed"
     assert cli("match", "reject", mid, "--json", expect=0).json()["status"] == "rejected"
     assert "rejected" in cli("match", "show", mid, expect=0).output

@@ -36,7 +36,9 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 
 
 def now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    """UTC timestamp with microseconds, so back-to-back syncs can't share a timestamp (mark_stale compares them).
+    Older rows hold whole seconds; as strings "…:10+00:00" sorts before "…:10.5+00:00", so mixing is safe."""
+    return datetime.now(timezone.utc).isoformat()
 
 
 def default_db_path() -> Path:
@@ -96,7 +98,11 @@ class Store:
         have = {r[1] for r in self.db.execute("PRAGMA table_info(matches)")}
         for col in ("confirmed_kalshi_hash", "confirmed_other_hash", "confirmed_by", "confirmed_at"):
             if col not in have:
-                self.db.execute(f"ALTER TABLE matches ADD COLUMN {col} TEXT")
+                try:
+                    self.db.execute(f"ALTER TABLE matches ADD COLUMN {col} TEXT")
+                except sqlite3.OperationalError as e:
+                    if "duplicate column" not in str(e).lower():  # another process migrated first
+                        raise
         self.db.commit()
 
     def _abort(self) -> None:
@@ -257,7 +263,7 @@ class Store:
         return row["text"] if row else ""
 
     def mark_stale(self, venue: str, before: str) -> int:
-        """After a COMPLETE sync: markets of this venue not seen since `before` have left the open feed."""
+        """After a COMPLETE sync (never after a failed or empty feed: a venue outage must not close every market): markets of this venue not seen since `before` have left the open feed."""
         cur = self.db.execute(
             "UPDATE markets SET status='stale' WHERE venue=? AND last_seen < ? AND COALESCE(status,'') != 'stale'",
             (venue, before),

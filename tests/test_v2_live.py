@@ -161,18 +161,11 @@ def test_watch_refs_bad_ref_emits_error_and_continues(db, us, confirmed):
 
 
 def test_sync_loop_cli_bounded(cli, us, monkeypatch):
-    """`sync --loop` must stop; we make the sleep between cycles raise KeyboardInterrupt after 2 cycles."""
-    import time
-    n = {"c": 0}
-
-    def fake_sleep(_s):
-        n["c"] += 1
-        if n["c"] >= 2:
-            raise KeyboardInterrupt
-
-    monkeypatch.setattr(time, "sleep", fake_sleep)
+    """`sync --loop` waits between cycles via Event.wait; make that wait stop the loop after the first cycle."""
+    import threading
+    monkeypatch.setattr(threading.Event, "wait", lambda self, timeout=None: self.set() or True)
     r = cli("sync", "--loop", "--interval", "1")
-    assert r.exit_code in (0, 130)
+    assert r.exit_code == 0
     evs = r.jsonl()
     assert [e for e in evs if e["event"] == "cycle_done"]
     for e in evs:

@@ -32,11 +32,23 @@ def _slug(text: str) -> str:
 
 
 def _side_keys(sides: list[dict]) -> list[str]:
-    """Stable keys, one per side: team abbreviation, else slugified side name; positional if those collide."""
-    keys = [_slug(str((s.get("team") or {}).get("abbreviation") or s.get("description") or "")) for s in sides]
-    if not all(keys) or len(set(keys)) != len(keys):
-        keys = [f"side{i + 1}" for i in range(len(sides))]
-    return keys
+    """Stable keys, one per side, never positional: team abbreviation, else the side's own API id, else its name."""
+    def unique(keys):
+        return all(keys) and len(set(keys)) == len(keys)
+
+    for pick in (
+        lambda s: _slug(str((s.get("team") or {}).get("abbreviation") or s.get("description") or "")),
+        lambda s: f"s{_slug(str(s['id']))}" if s.get("id") not in (None, "") else "",
+        lambda s: _slug(str(s.get("description") or "")),
+    ):
+        keys = [pick(s) for s in sides]
+        if unique(keys):
+            return keys
+    raise KeyError("marketSides (no stable side key)")
+
+
+def _txt(x) -> str | None:
+    return None if x is None else str(x)
 
 
 def _is_yes_no(sides: list[dict]) -> bool:
@@ -59,17 +71,17 @@ def normalize(m: dict) -> list[Market]:
         venue="polyus",
         event_id=slug,
         event_title=None,
-        title=m.get("question") or "",
-        rules=(m.get("description") or "").strip(),
-        close_time=m.get("endDate"),
+        title=_txt(m.get("question")) or "",
+        rules=(_txt(m.get("description")) or "").strip(),
+        close_time=_txt(m.get("endDate")),
         status=_status(m),
-        category=m.get("category"),
+        category=_txt(m.get("category")),
         url=f"https://polymarket.us/event/{slug}",
         volume=None,
     )
     if len(sides) < 2 or _is_yes_no(sides):
         yes = next((s for s in sides if str(s.get("description", "")).strip().lower() == "yes"), None)
-        return [Market(id=slug, outcome=m.get("title") or None, yes_price=_float((yes or {}).get("price")), **common)]
+        return [Market(id=slug, outcome=_txt(m.get("title")) or None, yes_price=_float((yes or {}).get("price")), **common)]
     return [
         Market(id=f"{slug}.{key}", outcome=str(s.get("description") or "") or None, yes_price=_float(s.get("price")), **common)
         for key, s in zip(_side_keys(sides), sides)
@@ -92,10 +104,11 @@ def iter_markets(
             raise VenueError("Polymarket US returned an unexpected 'markets' field")
         if not markets:
             return
-        ids = [m.get("id") for m in markets if isinstance(m, dict)]
-        if offset and ids and ids[0] == first_id:  # server ignored the offset: stop instead of looping forever
+        head = repr(markets[0])
+        if offset and head == first_id:  # server ignored the offset: stop instead of looping forever
             return
-        first_id = ids[0] if ids else None
+        if offset == 0:
+            first_id = head
         for m in markets:
             try:
                 if not isinstance(m, dict):

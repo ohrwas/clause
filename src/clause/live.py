@@ -92,7 +92,7 @@ def _fetch_venue(venue: str, http_factory, q: queue.Queue, stop, skipped: list[s
             http and http.client.close()
         except Exception:
             pass
-        _put(q, (_DONE, venue, err), None)
+        _put(q, (_DONE, venue, err), stop)
 
 
 def _put(q: queue.Queue, item, stop) -> bool:
@@ -105,6 +105,16 @@ def _put(q: queue.Queue, item, stop) -> bool:
                 return False
 
 
+class _Either:
+    """is_set() is true when the caller's stop or this cycle's own event is set."""
+
+    def __init__(self, a, b):
+        self.a, self.b = a, b
+
+    def is_set(self) -> bool:
+        return self.a.is_set() or self.b.is_set()
+
+
 def sync_cycle(
     store: Store, http_factory: Callable[[], Http] = Http, venues=None, on_event: OnEvent | None = None, stop=None
 ) -> dict:
@@ -115,7 +125,9 @@ def sync_cycle(
     partial?, error?}}, "errors": ["venue: message", ...]}. Never raises for a venue failure.
     """
     on_event = on_event or (lambda ev: None)
-    stop = stop or threading.Event()
+    outer = stop or threading.Event()
+    cycle_stop = threading.Event()  # private to this cycle; workers watch it, not the caller's stop
+    stop = _Either(outer, cycle_stop)
     venues = list(venues or VENUES)
     started = now_iso()
     t0 = time.monotonic()
@@ -130,33 +142,38 @@ def sync_cycle(
         t.start()
 
     pending, stop_seen_at = set(venues), None
-    while pending:
-        try:
-            item = q.get(timeout=0.5)
-        except queue.Empty:
-            if stop.is_set():
-                stop_seen_at = stop_seen_at or time.monotonic()
-                if time.monotonic() - stop_seen_at > 5:  # abandon workers stuck in a slow request (daemon threads)
-                    break
-            continue
-        if item[0] is _DONE:
-            _, v, e = item
-            pending.discard(v)
-            res[v]["seconds"] = round(time.monotonic() - t0, 1)
-            if e is not None:
-                res[v]["error"] = _describe(e)
-            continue
-        v, batch = item
-        try:
-            s = store.upsert_markets(batch)
-        except Exception as e:  # e.g. database locked by another process: report, keep draining
-            res[v]["error"] = res[v].get("error") or _describe(e)
-            continue
-        for k in ("seen", "new", "changed"):
-            res[v][k] += s[k]
-        _announce_changes(store, s["changes"], on_event)
+    try:
+        while pending:
+            try:
+                item = q.get(timeout=0.5)
+            except queue.Empty:
+                if stop.is_set():
+                    stop_seen_at = stop_seen_at or time.monotonic()
+                    if time.monotonic() - stop_seen_at > 5:  # abandon workers stuck in a slow request (daemon threads)
+                        break
+                continue
+            if item[0] is _DONE:
+                _, v, e = item
+                pending.discard(v)
+                res[v]["seconds"] = round(time.monotonic() - t0, 1)
+                if e is not None:
+                    res[v]["error"] = _describe(e)
+                continue
+            v, batch = item
+            try:
+                s = store.upsert_markets(batch)
+            except Exception as e:  # e.g. database locked by another process: report, keep draining
+                res[v]["error"] = res[v].get("error") or _describe(e)
+                continue
+            for k in ("seen", "new", "changed"):
+                res[v][k] += s[k]
+            _announce_changes(store, s["changes"], on_event)
+    finally:  # however the drain ends (even an exception from on_event/the store), release the workers
+        cycle_stop.set()
+        for t in threads:
+            t.join(timeout=2)
 
-    stopped = stop.is_set()
+    stopped = outer.is_set()
     for v in venues:
         r = res[v]
         r["skipped"] = len(skipped[v])
@@ -165,7 +182,8 @@ def sync_cycle(
             if "error" in r:
                 _emit(on_event, _event("error", venue=v, error=r["error"]))
             continue
-        # Complete sync: markets that left the open feed are stale. Guard against a venue returning a stub page.
+        # Complete sync: markets that left the open feed are stale. Outage protection: an empty or tiny feed
+        # (fewer than half the stored markets) closes nothing and is reported as an error instead.
         before = store.live_count(v) - r["new"]
         if r["seen"] >= max(1, before // 2):
             r["stale"] = _close_stale(store, v, started, on_event)

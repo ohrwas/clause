@@ -170,3 +170,85 @@ def test_contract_type_conflicts_lower_the_score():
     fin = mk("k", "Will Zack Baun be selected as a finalist for Defensive Player of the Year?")
     win = mk("p", "Will Zack Baun win the Defensive Player of the Year award?")
     assert pair_score(fin, win, 0.9) < 0.5
+
+
+# ---------------------------------------------------------------- precision regressions (real pairs from the fresh holdouts)
+def _score(a, b, sim=0.9):
+    from clause.match import pair_score
+    return pair_score(a, b, sim)
+
+
+def test_win_vs_draw_halftime_and_first_scorer_sides_are_different_contracts():
+    ev = "Den Haag vs Utrecht ADO vs FCU (Nov 29)"
+    win = mk("k", "Den Haag wins", event_title=ev, outcome="Den Haag")
+    assert _score(win, mk("p", "Will ADO Den Haag vs. FC Utrecht end in a draw?", event_title="ADO Den Haag vs. FC Utrecht", outcome="Draw (ADO Den Haag vs. FC Utrecht)")) < 0.75
+    assert _score(win, mk("p", "Den Haag leading at halftime?", event_title="ADO Den Haag vs. FC Utrecht - Halftime Result", outcome="Den Haag")) < 0.75
+    first = mk("k", "Will Valencia CF record the first goal of the game?", event_title="Valencia CF vs CA Osasuna: First Team to Score", outcome="Valencia CF")
+    other = mk("p", "CA Osasuna to score first vs. Valencia CF?", event_title="Valencia CF vs. CA Osasuna - First Team to Score", outcome="CA Osasuna")
+    assert any(d["code"] == "SIDE_DIFF" for d in compare(first, other))
+
+
+def test_suffix_rank_scope_and_qualifier_facets():
+    assert _score(mk("k", "Will Donald J. Trump Jr. be the Republican nominee?", outcome="Donald J. Trump Jr."),
+                  mk("p", "Will Donald Trump win the 2028 Republican nomination?", outcome="Donald Trump")) < 0.75
+    assert _score(mk("k", "Will Ellis Robinson IV be picked 2nd in the 2027 Draft?"), mk("p", "Will Ellis Robinson IV be the first overall pick in the 2027 Draft?")) < 0.75
+    assert _score(mk("k", "Malachi Hosley records the most rushing yards in the ACC", event_title="ACC: Rushing Yards Leader"),
+                  mk("p", "Will Malachi Hosley be the 2026 D1 Rushing Yards Leader?")) < 0.75
+    assert _score(mk("k", "Will Nico Collins record 1500+ receiving yards?"), mk("p", "Will Nico Collins have 1,500+ scrimmage yards?")) < 0.75
+    assert _score(mk("k", "Will Pat be the next head of state of Venezuela?"), mk("p", "Will Pat be the de facto leader of Venezuela?")) < 0.75
+    assert _score(mk("k", "When will Deel IPO?", event_title="When will Deel officially announce an IPO?"), mk("p", "Deel IPO before 2027?")) < 0.75
+    assert _score(mk("k", "Will Black Doves be #2 Global Netflix Show?"), mk("p", "Will Black Doves be the top global Netflix show this week?")) < 0.75
+    assert _score(mk("k", "Will Yale win Titled Tuesday?"), mk("p", "Will Yale win Titled Tuesday?")) >= 0.75
+
+
+def test_above_vs_at_least_and_above_vs_exactly_lower_the_score():
+    assert _score(mk("k", "Rotten Tomatoes score?", outcome="Above 70"), mk("p", "Will it score at least 70?", outcome="70+")) < 0.75
+    assert _score(mk("k", "Will Canada's annual inflation be above 3.1%?"), mk("p", "Will Canada's annual inflation increase by 3.1%?")) < 0.75
+    assert _score(mk("k", "Will the max temperature be >70° on Nov 29?"), mk("p", "Will the highest temperature be between 70-71°F on November 29?")) < 0.75
+
+
+def test_deadline_year_and_season_year():
+    assert _score(mk("k", "Will X announce a run before Jan 1, 2027?"), mk("p", "Will X announce a run before 2028?")) < 0.75
+    assert _score(mk("k", "Will Tyran Stokes win the 2026-27 Naismith award?"), mk("p", "Will Tyran Stokes win the 2027 Naismith award?")) >= 0.75
+
+
+def test_close_time_gap_is_low_up_to_a_month_and_high_beyond():
+    a = mk("k", "X?", close="2026-11-30T00:00:00Z")
+    sev = lambda b: [d["severity"] for d in compare(a, mk("p", "X?", close=b)) if d["code"] == "CLOSE_TIME_DIFF"]
+    assert sev("2026-12-12T00:00:00Z") == ["low"]
+    assert sev("2027-02-12T00:00:00Z") == ["high"]
+
+
+def test_polymarket_us_same_game_moneyline_is_safe_and_other_side_is_not():
+    k = mk("kalshi:KXNBAGAME-26NOV28ORLWAS-ORL", "Orlando wins", outcome="Orlando", close="2026-11-30T22:00:00Z",
+           event_title="Orlando vs Washington ORL vs WAS (Nov 28)", rules="If Orlando wins the game, the market resolves to Yes.", sources=["ESPN (https://www.espn.com)"])
+    title = "Who will win in the upcoming basketball event ORL Magic vs WAS Wizards scheduled for November 28, 2026 at 10:00 PM UTC?"
+    magic = mk("polyus:aec-nba-orl-was-2026-11-28.orl", title, outcome="Magic", close="2026-12-12T22:00:00Z", rules="This market will settle to the winner of the game.")
+    wiz = dict(magic, ref="polyus:aec-nba-orl-was-2026-11-28.was", outcome="Wizards")
+    assert not [d for d in compare(k, magic) if d["severity"] in ("high", "medium")]
+    assert any(d["code"] == "SIDE_DIFF" for d in compare(k, wiz))
+    assert _score(k, magic, 0.9) > _score(k, wiz, 0.9)
+
+
+def test_polymarket_us_spreads_totals_and_periods():
+    k = mk("kalshi:KXNCAAFSPREAD-26NOV28PURIND-IND22", "Indiana wins by over 21.5 points", outcome="Indiana wins by over 21.5 points",
+           event_title="Purdue vs Indiana: Spread PUR vs IND (Nov 28)")
+    t = "Will the Purdue cover 21.5 vs the Indiana in Purdue vs. Indiana?"
+    ind = mk("polyus:asc-cfb-pur-ind-2026-11-28-pos-21pt5.ind", t, outcome="-21.50")
+    pur = mk("polyus:asc-cfb-pur-ind-2026-11-28-pos-21pt5.pur", t, outcome="+21.50")
+    q3 = mk("polyus:asc-cfb-pur-ind-2026-11-28-3q-pos-21pt5.ind", t, outcome="-21.50")
+    assert _score(k, ind) >= 0.75
+    assert _score(k, pur) < 0.75  # the complement (Purdue +21.5), not the same contract
+    assert _score(k, q3) < 0.75  # same title, but a third-quarter spread
+    over = mk("k", "Will over 2.5 maps be played?", outcome="Over 2.5 maps", event_title="G2 vs THE ONE")
+    po = mk("polyus:tsc-cs2-g2-one-2026-11-29-tot-2pt5.over", "Will the total in G2 vs. THE ONE be more than 2.5?", outcome="Over")
+    from clause.diff import comparators
+    assert "below" in comparators(dict(po, outcome="Under")) and "above" in comparators(po)
+
+
+def test_map_winner_is_not_the_series_winner_and_props_must_match_stat():
+    from clause.diff import facet_conflicts
+    assert any(f == "segment" for f, *_ in facet_conflicts(mk("k", "Team Yandex wins map 1", outcome="Team Yandex"), mk("p", "Who will win Team Yandex vs 1win", outcome="Team Yandex")))
+    k = mk("k", "Brayden Burries: 2+ rebounds", outcome="Brayden Burries: 2+")
+    assert _score(k, mk("p", "Will Brayden Burries record at least 2 steals in OKC vs MIL?", outcome="Brayden Burries")) < 0.75
+    assert _score(mk("k", "Fernando Mendoza: 22+ passing yards"), mk("p", "Will Fernando Mendoza record 22+ passing completions?")) < 0.75

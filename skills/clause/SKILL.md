@@ -1,34 +1,44 @@
 ---
 name: clause
-description: Read, risk-check, diff and cross-match prediction-market resolution rules (Kalshi, Polymarket) with the `clause` CLI. Use when asked whether a market's rules are ambiguous, what changed in a market's rules, whether a Kalshi and a Polymarket market are really the same bet, or to monitor markets for rule edits.
+description: Read, risk-check, diff and cross-match prediction-market resolution rules (Kalshi, Polymarket, Polymarket US) with the `clause` CLI or its MCP tools. Use it when the user asks:
+  - whether a market's rules are ambiguous
+  - whether a Kalshi market and a Polymarket market are really the same bet
+  - which cross-venue pairs are safe to trade
+  - what changed in a market's rules
+  - to monitor markets for rule edits
 ---
 
 # clause: prediction-market rules tooling
 
-Always pass `--json` and parse the output. Market refs are `kalshi:TICKER`, `poly:market-slug`, or a Polymarket URL.
+If the `clause` MCP tools are connected (`rules`, `check`, `pairs`, `search`, `changes`), use them. Otherwise run the CLI with `--json` and parse the output: every object has `schema_version`, lists come back as `items`, and errors come back as `error`.
+
+Market refs:
+- `kalshi:TICKER`
+- `poly:slug`
+- `polyus:slug`, or `polyus:slug.side` for one side of a Polymarket US moneyline, spread or total
+- a Polymarket URL
 
 ## Pick the command
 
 | Question | Command |
 |---|---|
+| "Is Kalshi X the same bet as Polymarket Y?" | `clause check kalshi:X polyus:Y --json`. SAFE (exit 0) only for a confirmed pair. If the reason is "unconfirmed", the auto-match is strong but needs the user to review and confirm it. |
+| "Which pairs can I trade?" | `clause pairs --json` (tradeable tier). Use `--tier strict` for good unconfirmed candidates. |
 | "Are this market's rules ambiguous?" | `clause rules <ref> --json` (works with no sync) |
-| "Which big markets have risky rules?" | `clause sync --json`, then `clause flags --min-score 30 --json` |
-| "Did the rules change?" | `clause diff <ref> --json` or `clause changes --since 24h --json` |
-| "Is Kalshi X the same bet as Polymarket Y?" | `clause diff kalshi:X poly:Y --text --json` |
-| "Find cross-venue pairs" | `clause match run --query <topic> --json`, then `clause match list --differ-only --json` |
-| "Find a market's ref" | `clause search "<words>" --json` (needs a prior sync) |
-| "Alert me on rule edits" | `clause watch add <ref>`, then `clause watch run --once` (prints JSONL; good for cron) |
+| "Which big markets have risky rules?" | `clause flags --min-score 30 --json` |
+| "Did the rules change?" | `clause changes --since 24h --json`, then `clause diff <ref> --json` |
+| "Find a market's ref" | `clause search "<words>" --json` |
+| "No data yet" error or empty results | Run `clause sync` once (about 5 minutes) and tell the user it's a one-time step. |
 
 ## Reading results
 
-- `analysis.flags[]`: each flag has a `code`, a `severity` (high, medium, low or info), a `message`, and `evidence`, which quotes the text that triggered it. Quote the evidence to the user.
-- `analysis.score`: 0–100. Treat 30 or more as "read the rules carefully before trading".
-- `differences[]` in a two-market diff: `THRESHOLD_DIFF`, `COMPARATOR_DIFF`, `YEAR_DIFF`, `SCOPE_DIFF`, `SIDE_DIFF`, `CLOSE_TIME_DIFF`, `SOURCE_DIFF`, `TIMEZONE_DIFF`, `ASYMMETRIC_RISK` and `INCLUSIVITY_DIFF`. If any is high, the pair is **not** a safe arbitrage pair.
-- Errors: exit code 1 with `{"error": "..."}` on stdout. Report the message; don't retry in a loop.
-- Match candidates at the default 0.75 are about 96% precise. Below 0.80 precision drops to about 81%, so check those pairs before relying on them.
-- Flags are heuristics. Before saying a market will resolve a certain way, read the `rules` text yourself.
+- **`check` / `pairs`:** only `tradeable` pairs (confirmed, no material difference, rules unchanged since confirmation) are safe to act on automatically. For anything else, show the user the `reasons`.
+- **`analysis.flags[]` (from `rules`):** each flag has a code, severity, message and evidence. Quote the evidence.
+- **`analysis.score` (from `rules`):** a score of 30 or more means "read the rules carefully before trading".
+- **Differences:** any high one (`THRESHOLD_DIFF`, `COMPARATOR_DIFF`, `YEAR_DIFF`, `SCOPE_DIFF`, `SIDE_DIFF`, or `CLOSE_TIME_DIFF` over 30 days) means the two markets are not the same bet.
+- **Heuristics:** flags and matching are heuristics. Before claiming how a market will resolve, read its `rules` text yourself.
 
 ## Don'ts
 
-- Don't run `clause sync` repeatedly in one session. It takes minutes and pulls about 200k markets.
-- Don't `match confirm` a pair until you've checked that both resolution criteria really describe the same event.
+- Don't run `clause sync` more than once per session. A re-sync takes about 45s, the first one about 5 minutes.
+- Don't run `clause match confirm` on the user's behalf without showing them both rules and getting a yes. A confirmation is what makes a pair tradeable for bots.

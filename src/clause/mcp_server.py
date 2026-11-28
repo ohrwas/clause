@@ -10,9 +10,10 @@ import json
 import sys
 
 from . import __version__
-from .api import Clause, describe
+from .api import MAX_LIMIT, Clause, describe
 from .models import ClauseError
 
+PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")  # versions we speak; others get 2025-06-18
 _S, _B, _I = "string", "boolean", "integer"
 
 # name -> (description, {param: (type, description)}, required, call(clause, args))
@@ -74,6 +75,8 @@ def call_tool(clause: Clause, name: str, args: dict) -> dict:
         missing = [r for r in req if r not in args]
         if missing:
             raise ClauseError(f"missing argument: {', '.join(missing)}")
+        if "limit" in args:
+            args = {**args, "limit": max(1, min(int(args["limit"]), MAX_LIMIT))}
         data = fn(clause, args)
         return {"content": [{"type": "text", "text": json.dumps(data, default=str, allow_nan=False)}]}
     except Exception as e:
@@ -94,7 +97,7 @@ def handle(clause: Clause, msg: dict) -> dict | None:
 
     if method == "initialize":
         return ok({
-            "protocolVersion": params.get("protocolVersion") or "2025-06-18",
+            "protocolVersion": params.get("protocolVersion") if params.get("protocolVersion") in PROTOCOLS else PROTOCOLS[2],
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "clause", "version": __version__},
         })

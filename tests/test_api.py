@@ -19,6 +19,7 @@ from conftest import (
 K_REF = "kalshi:KXBTC-26DEC31-T100000"
 P_REF = "poly:bitcoin-above-100k-dec-31-2026"
 
+CMD = api_mod.clause_command()
 SCHEMA = json.loads((__import__("pathlib").Path(clause.__file__).parent / "schema.json").read_text())
 
 
@@ -31,6 +32,13 @@ def c(db, venues):
     cl = Clause()
     cl.sync()
     return cl
+
+
+def _confirm(cli, k, o, against):
+    """SAFE requires a confirmed pair: register it, then vouch for it."""
+    from clause.match import match_id
+    cli("match", "run", "--against", against, "--min-score", "0.5", expect=0)
+    cli("match", "confirm", match_id(k, o), "--by", "tester", expect=0)
 
 
 def confirm_pair(cli, by="tester"):
@@ -117,6 +125,9 @@ def test_help_has_quickstart(cli):
 
 
 def test_check_same_contract_is_safe(c, cli):
+    r = c.check(K_REF, P_REF)  # same contract but not vouched for yet -> never SAFE
+    assert r["verdict"] == "NOT_SAFE" and any("unconfirmed" in x for x in r["reasons"])
+    _confirm(cli, K_REF, P_REF, "poly")
     r = c.check(K_REF, P_REF)
     assert r["verdict"] == "SAFE" and r["safe"] and r["reasons"] == []
     validate(r, "check")
@@ -126,7 +137,7 @@ def test_check_same_contract_is_safe(c, cli):
 
 def test_check_threshold_mismatch_is_not_safe_exit_1(db, venues, cli):
     venues.poly_events = [poly_event([poly_market(question="Will Bitcoin be above $150,000 on December 31, 2026?",
-                                                    description=POLY_RULES.replace("$100,000", "$150,000"))])]
+                                                    description=POLY_RULES.replace("$100,000", "$150,000"), groupItemTitle="150,000")])]
     cli("sync", expect=0)
     r = cli("check", K_REF, P_REF, "--json", expect=1).json()
     validate(r, "check")
@@ -162,7 +173,8 @@ def test_pairs_against_filter_and_human_table(cli, synced):
     confirm_pair(cli)
     assert cli("pairs", "--tier", "all", "--against", "polyus", "--json", expect=0).json()["items"] == []
     assert len(cli("pairs", "--tier", "all", "--against", "poly", "--json", expect=0).json()["items"]) == 1
-    assert "review" in cli("pairs", "--tier", "all", expect=0).output  # human table renders
+    tbl = cli("pairs", "--tier", "all", expect=0).output  # human table renders; tier column never truncated
+    assert any(t in tbl for t in ("tradeable", "strict", "review"))
 
 
 def test_match_confirm_records_by(cli, synced):
@@ -199,6 +211,7 @@ def rpc(i, method, params=None):
 
 def test_mcp_roundtrip(db, venues, cli):
     cli("sync", expect=0)
+    _confirm(cli, K_REF, P_REF, "poly")
     reqs = [
         rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -247,6 +260,7 @@ def test_mcp_survives_garbage_and_keeps_stdout_clean(db):
 
 def test_connect_print_does_nothing(cli, tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     for agent in ("claude", "codex", "cursor"):
         j = cli("connect", agent, "--print", "--json", expect=0).json()
         assert j["printed_only"] and j["action"].startswith("would")
@@ -255,13 +269,14 @@ def test_connect_print_does_nothing(cli, tmp_path, monkeypatch):
 
 def test_connect_codex_idempotent_and_backs_up(cli, tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     cfg = tmp_path / ".codex" / "config.toml"
     cfg.parent.mkdir()
     cfg.write_text('model = "x"\n\n[mcp_servers.other]\ncommand = "o"\n')
     assert cli("connect", "codex", "--json", expect=0).json()["action"] == "added"
     text = cfg.read_text()
     assert 'model = "x"' in text and "[mcp_servers.other]" in text
-    assert '[mcp_servers.clause]\ncommand = "clause"\nargs = ["mcp"]' in text
+    assert f'[mcp_servers.clause]\ncommand = {json.dumps(CMD)}\nargs = ["mcp"]' in text
     assert len(list(cfg.parent.glob("config.toml.bak-*"))) == 1
     assert cli("connect", "codex", "--json", expect=0).json()["action"] == "unchanged"
     assert cfg.read_text() == text and text.count("[mcp_servers.clause]") == 1
@@ -271,11 +286,11 @@ def test_connect_cursor_merges_and_is_idempotent(cli, tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     cfg = tmp_path / ".cursor" / "mcp.json"
     assert cli("connect", "cursor", "--json", expect=0).json()["action"] == "added"  # no file yet: created, no backup
-    assert json.loads(cfg.read_text()) == {"mcpServers": {"clause": {"command": "clause", "args": ["mcp"]}}}
+    assert json.loads(cfg.read_text()) == {"mcpServers": {"clause": {"command": CMD, "args": ["mcp"]}}}
     cfg.write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}, "keep": 1}))
     assert cli("connect", "cursor", "--json", expect=0).json()["action"] == "added"
     got = json.loads(cfg.read_text())
-    assert got["keep"] == 1 and got["mcpServers"]["other"] == {"command": "x"} and got["mcpServers"]["clause"]["args"] == ["mcp"]
+    assert got["keep"] == 1 and got["mcpServers"]["other"] == {"command": "x"} and got["mcpServers"]["clause"] == {"command": CMD, "args": ["mcp"]}
     assert len(list(cfg.parent.glob("mcp.json.bak-*"))) == 1
     assert cli("connect", "cursor", "--json", expect=0).json()["action"] == "unchanged"
 
@@ -287,6 +302,10 @@ def test_connect_cursor_refuses_broken_json(cli, tmp_path, monkeypatch):
     cfg.write_text("{not json")
     assert "not valid JSON" in cli("connect", "cursor", "--json", expect=1).json()["error"]
     assert cfg.read_text() == "{not json"
+    for bad in ("[]", "null", '{"mcpServers": []}'):  # M2: wrong-shaped JSON is a clean error, not an AttributeError
+        cfg.write_text(bad)
+        assert "not valid JSON" in cli("connect", "cursor", "--json", expect=1).json()["error"]
+        assert cfg.read_text() == bad
 
 
 def test_connect_claude_runs_claude_cli(cli, monkeypatch):
@@ -296,13 +315,176 @@ def test_connect_claude_runs_claude_cli(cli, monkeypatch):
         calls.append(cmd)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr(api_mod.shutil, "which", lambda n: "/bin/claude")
+    real_which = api_mod.shutil.which
+    monkeypatch.setattr(api_mod.shutil, "which", lambda n: "/bin/claude" if n == "claude" else real_which(n))
     monkeypatch.setattr(api_mod.subprocess, "run", fake_run)
     assert cli("connect", "claude", "--json", expect=0).json()["action"] == "added"
-    assert calls == [["claude", "mcp", "add", "--scope", "user", "clause", "--", "clause", "mcp"]]
+    assert calls == [["claude", "mcp", "add", "--scope", "user", "clause", "--", CMD, "mcp"]]
     monkeypatch.setattr(api_mod.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "MCP server clause already exists"))
     assert cli("connect", "claude", "--json", expect=0).json()["action"] == "unchanged"
 
 
 def test_connect_unknown_agent(cli):
     assert "unknown agent" in cli("connect", "vim", "--json", expect=1).json()["error"]
+
+
+# ------------------------------------------------------------------ bot-safety regressions (reviewer2)
+
+
+def make_pair(cli, venues, poly_rules=POLY_RULES, confirm=True):
+    """Sync, build the registry, optionally confirm via the CLI. Returns the match id."""
+    cli("sync", expect=0)
+    cli("match", "run", "--min-score", "0.5", expect=0)
+    mid = cli("match", "list", "--json", expect=0).json()["items"][0]["match_id"]
+    if confirm:
+        cli("match", "confirm", mid, "--by", "t", expect=0)
+    return mid
+
+
+def edit_poly_threshold(cli, venues):
+    venues.poly_events = [poly_event([poly_market(question="Will Bitcoin be above $150,000 on December 31, 2026?",
+                                                    description=POLY_RULES.replace("$100,000", "$150,000"), groupItemTitle="150,000")])]
+    cli("sync", expect=0)
+
+
+def age_markets(db, seconds=3600):
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    old = (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
+    con = sqlite3.connect(db)
+    con.execute("UPDATE markets SET last_seen=?", (old,))
+    con.commit()
+    con.close()
+
+
+def test_h1_pairs_recomputes_differences_not_stale_ones(cli, venues, db):
+    mid = make_pair(cli, venues, confirm=False)
+    edit_poly_threshold(cli, venues)
+    Clause().store.set_match_status(mid, "confirmed", by="race")  # a confirm that slipped past the CLI guard
+    item = Clause().pairs("all")["items"][0]
+    assert item["tier"] != "tradeable" and any(d["severity"] in ("high", "medium") for d in item["differences"])
+    assert Clause().pairs("tradeable")["items"] == []
+    assert Clause().check(K_REF, P_REF)["verdict"] == "NOT_SAFE"
+
+
+def test_h1_confirm_refuses_material_difference_and_checks_expect(cli, venues, db):
+    mid = make_pair(cli, venues, confirm=False)
+    shown = cli("match", "show", mid, "--json", expect=0).json()
+    token = shown["confirm_token"]
+    assert len(token.split(":")) == 2 and all(len(x) == 8 for x in token.split(":"))
+    assert cli("match", "confirm", mid, "--expect", "deadbeef:deadbeef", "--json", expect=1).json()["error"].startswith("rules changed")
+    cli("match", "confirm", mid, "--expect", token, "--by", "bot", expect=0)
+    cli("match", "reject", mid, expect=0)
+    edit_poly_threshold(cli, venues)
+    err = cli("match", "confirm", mid, "--json", expect=1).json()["error"]
+    assert "refusing to confirm" in err and "THRESHOLD_DIFF" in err
+    assert cli("match", "show", mid, "--json", expect=0).json()["rules_differ"]
+
+
+def test_h2_check_is_not_weaker_than_tradeable(db, venues, cli):
+    from clause.models import Market
+
+    def mk(v, i, rules, status="active"):
+        return Market(venue=v, id=i, event_id="e", event_title="Will the Fed cut rates in December 2026?", title="Will the Fed cut rates in December 2026?",
+                      outcome=None, rules=rules, close_time="2026-12-31T22:00:00Z", status=status, yes_price=0.5)
+
+    ok = "Resolves yes if the FOMC cuts rates at the December 2026 meeting."
+    c = Clause()
+    c.store.upsert_markets([mk("kalshi", "A", ""), mk("poly", "a", ""), mk("kalshi", "B", ok, None), mk("poly", "b", ok, None),
+                            mk("kalshi", "C", ok, "initialized"), mk("poly", "c", ok, "inactive")])
+    for a, b in (("A", "a"), ("B", "b"), ("C", "c")):
+        r = c.check(f"kalshi:{a}", f"poly:{b}")
+        assert r["verdict"] == "NOT_SAFE" and r["reasons"], (a, r)
+
+
+def test_h2_registered_candidate_needs_tradeable_and_unregistered_strict_is_noted(cli, venues, db):
+    mid = make_pair(cli, venues, confirm=False)
+    r = Clause().check(K_REF, P_REF)  # registered but nobody confirmed it
+    assert r["verdict"] == "NOT_SAFE" and r["match_id"] == mid
+    cli("match", "confirm", mid, "--by", "t", expect=0)
+    assert Clause().check(K_REF, P_REF)["verdict"] == "SAFE"
+
+
+def test_h3_stale_data_demotes_pair_and_check(cli, venues, db):
+    make_pair(cli, venues)
+    assert Clause().pairs("tradeable")["items"]
+    age_markets(db)
+    assert Clause().pairs("tradeable")["items"] == []
+    item = Clause().pairs("all")["items"][0]
+    assert item["tier"] == "review" and any("stale data" in r and "clause sync" in r for r in item["reasons"])
+    assert Clause().check(K_REF, P_REF)["verdict"] == "NOT_SAFE"
+    assert api_mod.FRESH_SECONDS == 300
+
+
+def test_m4_strict_tier_is_unconfirmed_strict_matches(cli, venues, db):
+    mid = make_pair(cli, venues, confirm=False)
+    strict = Clause().pairs("strict")["items"]
+    assert [i["match_id"] for i in strict] == [mid] and strict[0]["reasons"] == ["unconfirmed: strict auto-match only"]
+    cli("match", "confirm", mid, "--by", "t", expect=0)
+    assert Clause().pairs("strict")["items"] == []  # confirmed pairs are tradeable (or review), never strict
+    assert [i["tier"] for i in Clause().pairs("all")["items"]] == ["tradeable"]
+
+
+def test_m1_codex_existing_clause_in_any_toml_spelling_is_left_alone(tmp_path):
+    cfg = tmp_path / ".codex" / "config.toml"
+    cfg.parent.mkdir()
+    for text in ('[mcp_servers]\nclause = { command = "mine", args = ["x"] }\n', "[ mcp_servers.'clause' ]\ncommand = \"mine\"\n",
+                 'mcp_servers.clause.command = "mine"\n'):
+        cfg.write_text(text)
+        assert api_mod.connect("codex", home=tmp_path)["action"] == "exists_custom"
+        assert cfg.read_text() == text and not list(cfg.parent.glob("*.bak*"))
+
+
+def test_m1_codex_refuses_edit_that_would_break_the_file(tmp_path):
+    cfg = tmp_path / ".codex" / "config.toml"
+    cfg.parent.mkdir()
+    cfg.write_text('mcp_servers = { other = { command = "x" } }\n')  # appending [mcp_servers.clause] would be a TOML error
+    with pytest.raises(ClauseError, match="by hand"):
+        api_mod.connect("codex", home=tmp_path)
+    assert cfg.read_text() == 'mcp_servers = { other = { command = "x" } }\n'
+    cfg.write_text("not = [toml")
+    with pytest.raises(ClauseError, match="not valid TOML"):
+        api_mod.connect("codex", home=tmp_path)
+
+
+def test_m1_codex_honors_codex_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "elsewhere"))
+    r = api_mod.connect("codex")
+    assert r["path"] == str(tmp_path / "elsewhere" / "config.toml") and (tmp_path / "elsewhere" / "config.toml").exists()
+
+
+def test_m2_cursor_keeps_mode_follows_symlink_keeps_custom_entry(tmp_path):
+    real = tmp_path / "dotfiles" / "mcp.json"
+    real.parent.mkdir()
+    real.write_text(json.dumps({"mcpServers": {"clause": {"command": "/opt/mine", "args": ["serve"]}, "名前": {"command": "é"}}}, ensure_ascii=False))
+    real.chmod(0o600)
+    link = tmp_path / ".cursor" / "mcp.json"
+    link.parent.mkdir()
+    link.symlink_to(real)
+    r = api_mod.connect("cursor", home=tmp_path)
+    assert r["action"] == "exists_custom" and json.loads(real.read_text())["mcpServers"]["clause"]["command"] == "/opt/mine"
+    assert api_mod.connect("cursor", home=tmp_path, force=True)["action"] == "updated"
+    assert link.is_symlink() and real.stat().st_mode & 0o777 == 0o600
+    assert "名前" in real.read_text() and json.loads(real.read_text())["mcpServers"]["clause"]["command"] == CMD
+
+
+def test_l4_mcp_negotiates_protocol_version():
+    from clause import mcp_server
+
+    c = Clause.__new__(Clause)
+    got = lambda v: mcp_server.handle(c, rpc(1, "initialize", {"protocolVersion": v}))["result"]["protocolVersion"]
+    assert got("2025-11-25") == "2025-11-25" and got("2024-11-05") == "2024-11-05"
+    assert got("2099-01-01") == "2025-06-18" and got(None) == "2025-06-18"
+
+
+def test_l5_limits_are_capped(c):
+    from clause import mcp_server
+
+    assert api_mod.MAX_LIMIT == 200
+    seen = {}
+    c.store.list_matches = lambda status, differ, min_score, limit: seen.setdefault("n", limit) and []
+    c.pairs("all", limit=10**9)
+    assert seen["n"] <= api_mod.SCAN_ROWS
+    c.search = lambda q, v=None, limit=20: {"limit": limit}
+    res = mcp_server.call_tool(c, "search", {"query": "x", "limit": 10**9})
+    assert json.loads(res["content"][0]["text"])["limit"] == 200

@@ -8,7 +8,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
 
-from .diff import _parse_dt, comparator_kinds, comparators, facet_conflicts, headline_numbers, headline_years, side_conflict, teams
+from .diff import _PU_GAME, _abbrs, _parse_dt, month_days, comparator_kinds, comparators, facet_conflicts, headline_numbers, headline_years, side_conflict, teams
 
 STOP = set(
     """will the a an of in on at to by for be is are was were and or if this that market markets resolve resolves
@@ -51,8 +51,29 @@ def tokenize(text: str) -> list[str]:
     return out
 
 
+def game_token(m: dict) -> str:
+    """One shared token for every market on the same game ('gmorlwas1128'): Kalshi names the teams 'Orlando' and
+    Polymarket US 'Magic', but both carry the short codes and the date, so this ties the two venues' markets together."""
+    ref = str(m.get("ref") or "")
+    g = _PU_GAME.match(ref)
+    if g:
+        codes, md = sorted((g.group(1), g.group(2))), g.group(3) + g.group(4)
+    else:
+        ab, days = _abbrs(m), month_days(m)
+        if not ab or not days:
+            return ""
+        codes, md = sorted(a.lower() for a in ab), f"{days[0][0]:02d}{days[0][1]:02d}"
+    return "gm" + "".join(re.sub(r"[^a-z0-9]", "", c.lower()) for c in codes) + md
+
+
+_PU_BOILER = re.compile(r"^who will win in the upcoming \w+ event |\s+scheduled for .*$", re.I)
+
+
 def doc_text(m: dict) -> str:
-    return " ".join(x for x in (m.get("event_title"), m.get("title"), m.get("outcome")) if x)
+    title = _PU_BOILER.sub("", m.get("title") or "") or None  # Polymarket US moneyline boilerplate
+    text = " ".join(x for x in (m.get("event_title"), title, m.get("outcome")) if x)
+    gt = game_token(m)
+    return f"{text} {gt} {gt}" if gt else text
 
 
 def match_id(kalshi_ref: str, poly_ref: str) -> str:
@@ -67,6 +88,9 @@ def _vector(tokens: list[str], idf: dict[str, float]) -> tuple[dict[str, float],
 
 
 def _date_factor(a: dict, b: dict) -> float:
+    gt = game_token(a)
+    if gt and gt == game_token(b):
+        return 1.0  # same game on the same day: venues stamp "close" days after it, so the gap says nothing
     da, db = _parse_dt(a.get("close_time")), _parse_dt(b.get("close_time"))
     if not da or not db:
         return 0.9
@@ -165,3 +189,70 @@ def find_candidates(
             out.append({"kalshi": kalshi[i], "poly": poly[j], "score": round(score, 4), "text_sim": round(sim, 4)})
     out.sort(key=lambda d: -d["score"])
     return out
+
+
+# ---------------------------------------------------------------- tiers
+AUTO_FLOOR = 0.80  # strict automatic tier: measured on the labelled pairs (see tests/test_match_eval.py)
+OPEN_STATUSES = {"open", "active"}
+
+
+def _unknown_side(other: dict) -> bool:
+    """A two-team Polymarket moneyline is one market with two outcome tokens; clause can't say which one is 'Yes'."""
+    return bool(teams(other)) and not (other.get("outcome") or "").strip() and other.get("venue") != "polyus" \
+        and not str(other.get("ref") or "").startswith("polyus:")
+
+
+def auto_tier(row: dict, kalshi: dict, other: dict, differences: list[dict]) -> dict:
+    """Strict automatic tier: every gate except human confirmation.
+
+    Returns {"tier": "strict" | "not_strict", "reasons": [why not]}. Precision over recall: any doubt fails a gate.
+    """
+    why: list[str] = []
+    score = row.get("score")
+    if score is None:
+        why.append("the two markets don't look like the same contract (no match found)")
+    elif score < AUTO_FLOOR:
+        why.append(f"match score {score:.2f} is below the strict floor {AUTO_FLOOR}")
+    for d in differences:
+        if d["severity"] in ("high", "medium"):
+            why.append(f"{d['severity']} difference {d['code']}: {d['message']}")
+        elif d["code"] == "INCLUSIVITY_DIFF":
+            why.append("INCLUSIVITY_DIFF: one side counts the threshold itself, the other does not")
+    ka, ko = headline_numbers(kalshi), headline_numbers(other)
+    if ka and ko and not (teams(kalshi) or teams(other)) and comparator_kinds(kalshi) != comparator_kinds(other):
+        why.append("comparators differ (above/at least/exactly) on a numeric contract")
+    if _unknown_side(other):
+        why.append("other venue is a two-outcome moneyline with no side named: the Yes token can't be identified")
+    if not (kalshi.get("rules") or kalshi.get("full_rules")) or not (other.get("rules") or other.get("full_rules")):
+        why.append("rules text missing on one side")
+    return {"tier": "not_strict" if why else "strict", "reasons": why}
+
+
+def classify(row: dict, kalshi: dict, other: dict, differences: list[dict]) -> dict:
+    """Tier of a pair: tradeable | review | candidate | rejected. Pure: no DB, no network.
+
+    tradeable = human-confirmed AND every strict gate AND both markets open AND neither side's rules changed
+    since the confirmation. Confirmed pairs that fail anything fall to review; unconfirmed pairs that pass every
+    automatic gate are review (awaiting confirmation); the rest are candidates.
+    """
+    status = row.get("status") or "candidate"
+    if status == "rejected":
+        return {"tier": "rejected", "reasons": ["a person rejected this pair"]}
+    auto = auto_tier(row, kalshi, other, differences)
+    reasons = list(auto["reasons"])
+    for name, m in (("kalshi", kalshi), ("other", other)):
+        if (m.get("status") or "").lower() not in OPEN_STATUSES:
+            reasons.append(f"{name} market is {m.get('status') or 'unknown'}, not open")
+    if status != "confirmed":
+        if auto["tier"] == "strict" and not reasons:
+            return {"tier": "review", "reasons": ["passes every automatic gate; awaiting human confirmation"]}
+        return {"tier": "candidate", "reasons": reasons or ["not confirmed"]}
+    ck, co = row.get("confirmed_kalshi_hash"), row.get("confirmed_other_hash")
+    if not ck or not co:
+        reasons.append("re-confirm: no rules snapshot")
+    else:
+        if kalshi.get("rules_hash") != ck:
+            reasons.append("kalshi rules changed since confirmation")
+        if other.get("rules_hash") != co:
+            reasons.append("other-venue rules changed since confirmation")
+    return {"tier": "review", "reasons": reasons} if reasons else {"tier": "tradeable", "reasons": []}

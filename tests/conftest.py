@@ -213,6 +213,12 @@ class Result:
     def json(self):
         return json.loads(self.stdout)
 
+    def rows(self):
+        """The `items` of a list-style --json envelope (asserts the envelope)."""
+        j = self.json()
+        assert isinstance(j, dict) and j["schema_version"] == 1 and set(j) == {"schema_version", "items"}, j
+        return j["items"]
+
     def jsonl(self):
         return [json.loads(l) for l in self.stdout.splitlines() if l.strip()]
 
