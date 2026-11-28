@@ -1,0 +1,27 @@
+[project]
+name = "clause-cli"
+version = "0.1.0"
+description = "Resolution-rules parser, differ, watcher and cross-venue match registry for prediction markets (Kalshi, Polymarket)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["httpx>=0.27", "typer>=0.12"]
+
+[project.scripts]
+clause = "clause.cli:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/clause"]
+
+[dependency-groups]
+dev = [
+    "jsonschema>=4.26.0",
+    "pytest>=8",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

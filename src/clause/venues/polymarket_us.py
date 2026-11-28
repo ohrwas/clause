@@ -1,0 +1,149 @@
+"""Polymarket US public market data (gateway.polymarket.us, no auth needed for reads).
+
+A Polymarket US market can have two *sides* (e.g. a moneyline: one per team). Each side is its own tradeable
+contract, so it becomes one Market with id ``<slug>.<side-key>``. A plain Yes/No market stays one Market (id = slug).
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Callable, Iterator
+
+import httpx
+
+from ..http import Http
+from ..models import Market, VenueError
+
+BASE = "https://gateway.polymarket.us/v1"
+PAGE = 500  # the gateway's maximum page size
+
+
+def _float(x) -> float | None:
+    try:
+        f = float(x)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9._-]+", "-", text.lower()).strip("-._")
+
+
+def _side_keys(sides: list[dict]) -> list[str]:
+    """Stable keys, one per side: team abbreviation, else slugified side name; positional if those collide."""
+    keys = [_slug(str((s.get("team") or {}).get("abbreviation") or s.get("description") or "")) for s in sides]
+    if not all(keys) or len(set(keys)) != len(keys):
+        keys = [f"side{i + 1}" for i in range(len(sides))]
+    return keys
+
+
+def _is_yes_no(sides: list[dict]) -> bool:
+    return {str(s.get("description", "")).strip().lower() for s in sides} == {"yes", "no"}
+
+
+def _status(m: dict) -> str:
+    if m.get("closed"):
+        return "closed"
+    return "active" if m.get("active") else "inactive"
+
+
+def normalize(m: dict) -> list[Market]:
+    """One Market per side (or a single Market for a Yes/No market). Raises KeyError/TypeError on bad payloads."""
+    slug = m["slug"]
+    if not slug or not isinstance(slug, str):
+        raise KeyError("slug")
+    sides = [s for s in (m.get("marketSides") or []) if isinstance(s, dict)]
+    common = dict(
+        venue="polyus",
+        event_id=slug,
+        event_title=None,
+        title=m.get("question") or "",
+        rules=(m.get("description") or "").strip(),
+        close_time=m.get("endDate"),
+        status=_status(m),
+        category=m.get("category"),
+        url=f"https://polymarket.us/event/{slug}",
+        volume=None,
+    )
+    if len(sides) < 2 or _is_yes_no(sides):
+        yes = next((s for s in sides if str(s.get("description", "")).strip().lower() == "yes"), None)
+        return [Market(id=slug, outcome=m.get("title") or None, yes_price=_float((yes or {}).get("price")), **common)]
+    return [
+        Market(id=f"{slug}.{key}", outcome=str(s.get("description") or "") or None, yes_price=_float(s.get("price")), **common)
+        for key, s in zip(_side_keys(sides), sides)
+    ]
+
+
+def iter_markets(
+    http: Http, max_events: int | None = None, on_skip: Callable[[str], None] | None = None
+) -> Iterator[Market]:
+    """Yield every open market (one per side), paging by offset. Malformed markets are skipped (via on_skip)."""
+    offset, seen = 0, 0
+    first_id = None
+    while True:
+        params = {"active": "true", "closed": "false", "limit": PAGE, "offset": offset}
+        data = http.get_json(f"{BASE}/markets", params=params)
+        if not isinstance(data, dict):
+            raise VenueError("Polymarket US returned an unexpected response (expected a JSON object)")
+        markets = data.get("markets") or []
+        if not isinstance(markets, list):
+            raise VenueError("Polymarket US returned an unexpected 'markets' field")
+        if not markets:
+            return
+        ids = [m.get("id") for m in markets if isinstance(m, dict)]
+        if offset and ids and ids[0] == first_id:  # server ignored the offset: stop instead of looping forever
+            return
+        first_id = ids[0] if ids else None
+        for m in markets:
+            try:
+                if not isinstance(m, dict):
+                    raise TypeError("market is not an object")
+                if m.get("closed"):
+                    continue
+                yield from normalize(m)
+            except (KeyError, TypeError, AttributeError) as e:
+                if on_skip:
+                    on_skip(f"polyus market skipped ({type(e).__name__}: {e})")
+            seen += 1
+            if max_events and seen >= max_events:
+                return
+        if len(markets) < PAGE:
+            return
+        offset += len(markets)
+
+
+def _get(http: Http, path: str) -> dict | None:
+    try:
+        data = http.get_json(f"{BASE}/{path}")
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 404:
+            return None
+        raise
+    m = data.get("market") if isinstance(data, dict) else None
+    return m if isinstance(m, dict) else None
+
+
+def fetch_market(http: Http, ident: str) -> Market:
+    """ident: market slug, numeric id, or '<slug>.<side-key>'."""
+    try:
+        m = _get(http, f"market/id/{ident}" if ident.isdigit() else f"market/slug/{ident}")
+        want = None
+        if m is None and "." in ident and not ident.isdigit():
+            slug, _, want = ident.rpartition(".")
+            m = _get(http, f"market/slug/{slug}")
+        if m is None:
+            raise VenueError(f"Polymarket US has no market '{ident}'")
+        out = normalize(m)
+        if want is None:
+            if len(out) == 1:
+                return out[0]
+            keys = ", ".join(x.id for x in out)
+            raise VenueError(f"'{ident}' has {len(out)} sides; pick one with polyus:<slug>.<side>. Sides: {keys}")
+        for x in out:
+            if x.id == ident:
+                return x
+        raise VenueError(f"Polymarket US market '{m['slug']}' has no side '{want}' (sides: {', '.join(x.id for x in out)})")
+    except (KeyError, TypeError, AttributeError) as e:
+        raise VenueError(f"Polymarket US returned an unexpected response for {ident} ({type(e).__name__}: {e})") from e
