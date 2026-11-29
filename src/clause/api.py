@@ -141,7 +141,12 @@ def load(ref: str, live: bool, store: Store, http: Http | None = None) -> tuple[
 
 
 def has_data(store: Store) -> bool:
-    return store.db.execute("SELECT 1 FROM markets LIMIT 1").fetchone() is not None
+    """True once a full sync has loaded a venue. A few markets fetched one at a time by `check`/`rules` don't count:
+    pairs/search/flags would look empty and the user needs to be told to run `clause sync`."""
+    if store.full_syncs():
+        return True
+    row = store.db.execute("SELECT COUNT(*) FROM (SELECT 1 FROM markets LIMIT 10001)").fetchone()
+    return row[0] > 10000  # databases synced before full syncs were recorded
 
 
 def data_status(store: Store, running: bool = False, started: bool = False) -> dict:

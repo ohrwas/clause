@@ -95,3 +95,11 @@ def test_second_sync_loop_exits_cleanly_when_one_holds_the_lock(cli, venues, db)
     with background.sync_lock(db):
         r = cli("sync", "--loop", "--interval", "60", expect=0)
     assert "already keeping" in r.output
+
+
+def test_a_few_checked_markets_are_not_data_for_pairs(cli, venues):
+    """After a couple of live `rules`/`check` calls, pairs/search must still say to run `clause sync`."""
+    cli("rules", "kalshi:KXBTC-26DEC31-T100000", "--live", expect=0)
+    assert "clause sync" in cli("pairs").output
+    cli("sync", expect=0)
+    assert "clause sync" not in cli("pairs").output.split("No tradeable")[0]
