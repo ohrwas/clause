@@ -8,6 +8,7 @@ import unicodedata
 from functools import lru_cache
 from datetime import UTC, datetime
 
+from .games import same_game
 from .rules import SEVERITY_ORDER, analyze, extract_numbers, split_sentences
 
 
@@ -370,6 +371,9 @@ def _same_side(x: dict, y: dict, nx: str, ny: str) -> bool | None:
 
 def side_conflict(a: dict, b: dict) -> str | None:
     """Spread on the opposite team, or an exact score with the sides swapped. a/b may be either venue."""
+    g = same_game(a, b)
+    if g is not None:  # structurally the same game: the side is known exactly
+        return None if g["same_side"] else "The two sides name different teams."
     for x, y in ((a, b), (b, a)):
         tm = teams(y)
         if not tm:
@@ -691,7 +695,9 @@ def facet_conflicts(a: dict, b: dict) -> list[tuple[str, str, str]]:
         out.append(("outcome", "placeholder", "named"))
     if ("region" in fa) != ("region" in fb):
         out.append(("region", fa.get("region", "other"), fb.get("region", "other")))
-    out += [("team", *c) for c in _team_conflicts(a, b)]
+    game = same_game(a, b)  # same league, local date and teams (games.py): the date/team wording may differ
+    if not game:
+        out += [("team", *c) for c in _team_conflicts(a, b)]
     ent = None if (teams(a) and teams(b)) else _entity_conflict(a, b)  # games are checked team by team
     if ent:
         out.append(("entity", *ent))
@@ -700,7 +706,7 @@ def facet_conflicts(a: dict, b: dict) -> list[tuple[str, str, str]]:
         out.append(("location", ", ".join(sorted(la)) or "none", ", ".join(sorted(lb)) or "none"))  # "in Tampa" vs the whole US
     elif la and lb and not la & lb:
         out.append(("location", ", ".join(sorted(la)), ", ".join(sorted(lb))))
-    if _dates_conflict(a, b):
+    if not game and _dates_conflict(a, b):  # Polymarket US states the UTC date; the game's local date is in its id
         out.append(("date", ", ".join(f"{m}/{d}" for m, d, _ in month_days(a)), ", ".join(f"{m}/{d}" for m, d, _ in month_days(b))))
     return out
 

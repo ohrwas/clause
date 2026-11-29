@@ -33,10 +33,11 @@ from .venues import fetch_market, iter_markets
 app = typer.Typer(
     help="Resolution-rules parser, differ, watcher and cross-venue match registry for Kalshi and Polymarket.\n\n"
     "\b\nQuickstart:\n"
-    "  clause sync            1. snapshot the markets (once, a few minutes)\n"
-    "  clause pairs           2. pairs that are safe to trade across venues\n"
-    "  clause check <a> <b>   3. SAFE (exit 0) or NOT SAFE (exit 1)\n\n"
-    "AI agents: `clause connect claude|codex|cursor`. Market refs: kalshi:TICKER, poly:slug, polyus:slug (Polymarket URLs work too).",
+    "  clause check <a> <b>   same bet? SAFE (exit 0) or NOT SAFE (exit 1) + reasons. No setup needed\n"
+    "  clause sync            snapshot every market (once, ~5 min) for pairs / search / flags\n"
+    "  clause pairs           pairs that are safe to trade across venues\n\n"
+    "AI agents: `clause connect claude|codex|cursor` (data then stays fresh automatically).\n"
+    "Market refs: kalshi:TICKER, poly:slug, polyus:slug[.side] (Polymarket URLs work too).",
     no_args_is_help=True,
     add_completion=False,
     pretty_exceptions_enable=False,
@@ -204,7 +205,17 @@ def sync(
     _need(max_events is None or max_events >= 1, "--max-events must be 1 or more", json_out)
     if loop:
         _need(interval >= 1, "--interval must be 1 or more seconds", json_out)
-        return _run_events(lambda store, on_event, stop: _live().run_loop(store, venues, interval, on_event, stop))
+        from .background import exit_with_parent, sync_lock
+
+        def loop_once_locked(store, on_event, stop):
+            with sync_lock(store.path) as got:
+                if not got:  # another loop (e.g. started by an agent's `clause mcp`) already keeps this DB fresh
+                    err.print(f"Another `clause sync --loop` is already keeping {escape(str(store.path))} fresh. Nothing to do.")
+                    return
+                exit_with_parent(stop)
+                _live().run_loop(store, venues, interval, on_event, stop)
+
+        return _run_events(loop_once_locked)
     store = _store(current_analysis=True)
     if not json_out:
         err.print("[bold]Syncing " + ", ".join(venues) + "[/bold]")
@@ -287,15 +298,42 @@ def search(
 @_guard
 def status(json_out: JsonOpt = False):
     """Show the local store location and what it holds."""
+    from . import background
+    from .api import data_status, trust_strict_default
+
     s = _store()
-    data = {"db": str(s.path), **s.counts(), "watchlist": s.watch_list()}
+    fresh = data_status(s, running=background.running(s.path))
+    data = {"db": str(s.path), **s.counts(), "watchlist": s.watch_list(), "background_sync": fresh["background_sync"],
+            "fresh": fresh["fresh"], "freshness": fresh["venues"], "trust_strict": trust_strict_default()}
     if _emit(data, json_out):
         return
     out.print(f"db: {escape(data['db'])}")
     out.print("markets: " + " · ".join(f"{v} {data.get(v, 0):,}" for v in VENUES))
     if not has_data(s):
         out.print(EMPTY_HINT)
+    else:
+        ages = " · ".join(f"{v} {_age(x['age_seconds'])} ago" for v, x in fresh["venues"].items())
+        out.print(f"last synced: {ages}  ({'[green]fresh[/green]' if fresh['fresh'] else '[yellow]stale: run clause sync, or keep clause sync --loop running[/yellow]'})")
+    out.print(f"background sync: {'running' if data['background_sync'] else 'off'}"
+              + (" · [yellow]CLAUSE_TRUST_STRICT on[/yellow]" if data["trust_strict"] else ""))
     out.print(f"rule changes recorded: {data['changes']:,} · matches: {data['matches']:,} · watching: {len(data['watchlist'])}")
+
+
+@app.command()
+@_guard
+def prune(
+    days: Annotated[int, typer.Option(help="Delete markets that closed more than this many days ago.")] = 30,
+    json_out: JsonOpt = False,
+):
+    """Shrink the local database: delete markets closed more than N days ago (with their history and pairs).
+
+    Runs automatically once a day during sync; open markets and anything recent are never touched.
+    """
+    _need(days >= 1, "--days must be 1 or more", json_out)
+    data = _store().prune(days)
+    if not _emit(data, json_out):
+        out.print(f"Deleted {data['markets']:,} closed market(s) older than {days} days "
+                  f"({data['matches']:,} pairs, {data['changes']:,} change records, {data['rule_texts']:,} rules texts).")
 
 
 # ------------------------------------------------------------------ rules / flags
@@ -737,6 +775,28 @@ def match_export(
         sys.stdout.write(payload + "\n")
 
 
+@match_app.command("import")
+@_guard
+def match_import(
+    source: Annotated[str, typer.Argument(help="A `clause match export` file, or an https URL to one.")],
+    json_out: JsonOpt = False,
+):
+    """Import confirmed pairs shared by a teammate or the community.
+
+    Each pair is accepted only if both markets' rules today are exactly what the confirmer saw and show no
+    material difference; anything else is skipped with the reason. Works without a full sync.
+    """
+    data = _clause().import_confirmations(source)
+    if _emit(data, json_out):
+        return
+    out.print(f"[bold]{data['imported']}[/bold] pair(s) imported as confirmed.")
+    for s in data["skipped"][:20]:
+        out.print(f"  [yellow]skipped[/yellow] {escape(s.get('pair') or s.get('entry') or '')}: {escape(s['reason'])}")
+    if len(data["skipped"]) > 20:
+        out.print(f"  … and {len(data['skipped']) - 20} more (see --json)")
+    out.print("See them: [bold]clause pairs[/bold]")
+
+
 # ------------------------------------------------------------------ pairs / check (for bots and traders)
 
 
@@ -769,7 +829,8 @@ def pairs(
         if not has_data(c.store):
             out.print(EMPTY_HINT)
         elif tier == "tradeable":
-            out.print("No tradeable pairs yet. See candidates: [bold]clause pairs --tier review[/bold] · confirm one: [bold]clause match confirm <id> --by NAME[/bold]")
+            out.print("No tradeable pairs yet. Strong matches to confirm: [bold]clause pairs --tier strict[/bold] · "
+                      "confirm one: [bold]clause match confirm <id> --by NAME[/bold] · or import a team's: [bold]clause match import <file|url>[/bold]")
         else:
             out.print("No pairs in this tier. Build the registry with [bold]clause match run[/bold].")
         return
@@ -785,6 +846,7 @@ def pairs(
             _fmt_price(it["gap"]), escape("; ".join(it["reasons"]))[:60] or "–",
         )
     out.print(t)
+    out.print(f"[yellow]Heads-up:[/yellow] {escape(data['price_notice'])}")
 
 
 @app.command()
@@ -792,10 +854,10 @@ def pairs(
 def check(
     a: Annotated[str, typer.Argument(help="First market (kalshi:TICKER, poly:slug, polyus:slug).")],
     b: Annotated[str, typer.Argument(help="Second market.")],
-    live: LiveOpt = False,
+    live: Annotated[bool, typer.Option("--live/--cached", help="Fetch both markets fresh (default) or use the local snapshot.")] = True,
     json_out: JsonOpt = False,
 ):
-    """Is it safe to treat two markets as the same contract? SAFE or NOT SAFE, with reasons.
+    """Is it safe to treat two markets as the same contract? SAFE or NOT SAFE, with reasons. Needs no sync.
 
     Exit code: 0 = SAFE, 1 = NOT SAFE, 2 = could not check (bad ref, network, ...). Bots can branch on it.
     """
@@ -816,6 +878,8 @@ def check(
             out.print("[bold red]NOT SAFE[/bold red]")
             for r in data["reasons"]:
                 out.print(f"  - {escape(r)}")
+        for n in data.get("notes") or []:
+            out.print(f"[yellow]note:[/yellow] {escape(n)}")
         low = [d for d in data["differences"] if d["severity"] not in ("high", "medium")]
         if low:
             out.print("[dim]Minor notes:[/dim]")
@@ -830,11 +894,15 @@ def check(
 @app.command()
 @_guard
 def mcp():
-    """Run the MCP server on stdio (tools: rules, check, pairs, search, changes). Any MCP-capable agent can use it."""
-    from .mcp_server import serve
+    """Run the MCP server on stdio (tools: rules, check, pairs, search, changes, sync). Any MCP-capable agent can use it.
+
+    While it runs it keeps the local data fresh in the background (one `clause sync --loop` per database; set
+    CLAUSE_AUTOSYNC=0 to turn that off).
+    """
+    from .mcp_server import run
 
     sys.stdout.reconfigure(encoding="utf-8")
-    serve(_clause())
+    run(_clause())
 
 
 @app.command("connect")

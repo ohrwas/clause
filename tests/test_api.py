@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+
+import httpx
 import subprocess
 import sys
 
@@ -230,7 +232,7 @@ def test_mcp_roundtrip(db, venues, cli):
     assert len(r) == 11  # the notification got no reply
     assert r[1]["result"]["serverInfo"]["name"] == "clause" and "tools" in r[1]["result"]["capabilities"]
     tools = {t["name"]: t for t in r[2]["result"]["tools"]}
-    assert set(tools) == {"rules", "check", "pairs", "search", "changes"}
+    assert set(tools) == {"rules", "check", "pairs", "search", "changes", "sync"}
     assert all(t["inputSchema"]["type"] == "object" and t["description"] for t in tools.values())
     body = lambda i: json.loads(r[i]["result"]["content"][0]["text"])
     validate(body(3), "check")
@@ -412,8 +414,27 @@ def test_h3_stale_data_demotes_pair_and_check(cli, venues, db):
     assert Clause().pairs("tradeable")["items"] == []
     item = Clause().pairs("all")["items"][0]
     assert item["tier"] == "review" and any("stale data" in r and "clause sync" in r for r in item["reasons"])
-    assert Clause().check(K_REF, P_REF)["verdict"] == "NOT_SAFE"
-    assert api_mod.FRESH_SECONDS == 300
+    assert Clause().check(K_REF, P_REF, live=False)["verdict"] == "NOT_SAFE"  # stale snapshot: not safe
+    assert Clause().check(K_REF, P_REF)["verdict"] == "SAFE"  # check fetches live by default, so it is fresh again
+    assert api_mod.FRESH_SECONDS == 600
+
+
+def test_check_falls_back_to_snapshot_when_venue_is_unreachable(cli, venues, db):
+    make_pair(cli, venues)
+    venues.overrides["https://api.elections.kalshi.com"] = httpx.ConnectError("offline")
+    r = Clause().check(K_REF, P_REF)
+    assert any("venue unreachable" in n for n in r["notes"])  # said so, and the snapshot is fresh -> still SAFE
+    assert r["verdict"] == "SAFE"
+    age_markets(db)
+    assert Clause().check(K_REF, P_REF)["verdict"] == "NOT_SAFE"  # stale snapshot is never SAFE
+
+
+def test_check_registers_a_strong_unregistered_pair_for_one_step_confirm(cli, venues, db):
+    cli("sync", expect=0)
+    r = Clause().check(K_REF, P_REF)
+    assert r["verdict"] == "NOT_SAFE" and r["match_id"] and "unconfirmed" in r["reasons"][0]
+    cli("match", "confirm", r["match_id"], "--by", "t", expect=0)
+    assert Clause().check(K_REF, P_REF)["verdict"] == "SAFE"
 
 
 def test_m4_strict_tier_is_unconfirmed_strict_matches(cli, venues, db):

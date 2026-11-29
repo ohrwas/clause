@@ -284,7 +284,8 @@ def test_pairs_empty_db_says_to_sync(cli):
 
 def test_pairs_json_on_empty_db_is_empty_envelope(cli):
     r = cli("pairs", "--json")
-    assert r.json() == {"schema_version": 1, "items": []} or "error" in r.json()
+    j = r.json()
+    assert ("error" in j) or (j["schema_version"] == 1 and j["items"] == [] and "not live order books" in j["price_notice"])
 
 
 def test_pairs_against_filter(cli, us, paired):

@@ -36,7 +36,10 @@ from .venues import fetch_market, iter_markets
 
 TIERS = ("tradeable", "strict", "review", "all")
 AGENTS = ("claude", "codex", "cursor")
-FRESH_SECONDS = 300  # a pair is only tradeable/SAFE while both markets were synced within this many seconds
+PRICE_NOTICE = ("Prices and gap are snapshot quotes (last trade, or bid/ask mid) from the last sync, not live order "
+                "books, and ignore fees. Check each venue's current bid/ask and size before trading.")
+FRESH_SECONDS = 600  # a pair is only tradeable/SAFE while both markets were synced within this many seconds
+# (background sync runs every 5 minutes by default, plus ~45 s per cycle: 10 minutes leaves a safe margin)
 MAX_LIMIT = 200  # most rows `pairs` (and each MCP tool) returns in one call
 SCAN_ROWS = 5000  # `pairs` tiers other than tradeable look at the best-scoring matches only
 
@@ -139,6 +142,41 @@ def load(ref: str, live: bool, store: Store, http: Http | None = None) -> tuple[
 
 def has_data(store: Store) -> bool:
     return store.db.execute("SELECT 1 FROM markets LIMIT 1").fetchone() is not None
+
+
+def data_status(store: Store, running: bool = False, started: bool = False) -> dict:
+    """How fresh is the local data? Markets and last sync time per venue, plus whether background syncing runs."""
+    now = datetime.now(timezone.utc)
+    venues = {}
+    for r in store.db.execute("SELECT venue, COUNT(*) n, MAX(last_seen) last FROM markets WHERE status != 'stale' GROUP BY venue"):
+        last = _parse_iso(r["last"])
+        age = int((now - last).total_seconds()) if last else None
+        venues[r["venue"]] = {"markets": r["n"], "last_synced": r["last"], "age_seconds": age,
+                              "fresh": age is not None and age <= FRESH_SECONDS}
+    done = store.full_syncs()
+    loading = [v for v in VENUES if v not in done]
+    for v, x in venues.items():
+        x["complete"] = v in done
+    fresh = not loading and all(v["fresh"] for v in venues.values())
+    if not venues or loading:
+        msg = ("First sync in progress (about 5 minutes); check and rules work already." if running
+               else "No full sync yet. Run `clause sync` once (about 5 minutes).")
+        if venues and loading:
+            msg += f" Still loading: {', '.join(loading)}."
+    elif fresh:
+        msg = "Data is fresh."
+    else:
+        msg = "Data is older than 10 minutes. " + ("Background sync is refreshing it." if running else "Run `clause sync`.")
+    return envelope({"background_sync": running, "started_now": started, "fresh": fresh, "venues": venues,
+                     "message": msg, "db": str(store.path)})
+
+
+def _parse_iso(s):
+    try:
+        d = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
 
 
 EMPTY_HINT = "No data yet. Run this one command first: clause sync"
@@ -251,7 +289,9 @@ def match_view(store: Store, r: dict, fresh: bool = False) -> dict:
         "match_id": r["match_id"], "status": r["status"], "score": r["score"],
         "rules_differ": bool(diffs), "differences": diffs,
         "kalshi": side(r["kalshi_ref"], k), "poly": side(r["poly_ref"], p),  # "poly" holds the other venue (poly: or polyus:)
-        **({"confirmed_by": r.get("confirmed_by"), "confirmed_at": r.get("confirmed_at")} if r.get("confirmed_at") or r.get("confirmed_by") else {}),
+        **({"confirmed_by": r.get("confirmed_by"), "confirmed_at": r.get("confirmed_at"),
+            "confirmed_kalshi_hash": r.get("confirmed_kalshi_hash"), "confirmed_other_hash": r.get("confirmed_other_hash")}
+           if r.get("confirmed_at") or r.get("confirmed_by") else {}),
     }
     if fresh:
         view["confirm_token"] = confirm_token(k, p)
@@ -273,6 +313,56 @@ def confirm_match(store: Store, mid: str, by: str | None = None, expect: str | N
         raise ClauseError(f"refusing to confirm {mid}: " + "; ".join(bad))
     if not (store.set_match_status(mid, "confirmed", by=by) if by else store.set_match_status(mid, "confirmed")):
         raise ClauseError(f"no match {mid}")
+
+
+def import_confirmations(store: Store, source: str, http: Http | None = None) -> dict:
+    """Import confirmed pairs from a `clause match export` file or URL (a team's or the community's registry).
+
+    A pair is accepted only if BOTH markets' rules today are byte-for-byte what the confirmer saw (same hashes) and
+    today's rules show no high/medium difference; anything else is skipped with the reason. Markets missing locally
+    are fetched live, so this works without a full sync."""
+    try:
+        if re.match(r"https?://", source):
+            data = (http or Http()).get_json(source)
+        else:
+            data = json.loads(Path(source).expanduser().read_text())
+    except (OSError, ValueError, httpx.HTTPError) as e:
+        raise ClauseError(f"can't read {source}: {describe(e)}") from e
+    entries = data.get("matches") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        raise ClauseError(f"{source} is not a clause registry (expected {{\"matches\": [...]}} from `clause match export`)")
+    imported, skipped = [], []
+    for e in entries:
+        try:
+            kref, oref = e["kalshi"]["ref"], e["poly"]["ref"]
+            ck, co = e.get("confirmed_kalshi_hash"), e.get("confirmed_other_hash")
+        except (KeyError, TypeError):
+            skipped.append({"entry": str(e)[:80], "reason": "malformed entry"})
+            continue
+        if e.get("status") != "confirmed" or not ck or not co:
+            continue  # only vouched-for pairs with a rules snapshot travel
+        pair = f"{kref} <-> {oref}"
+        try:
+            k, _ = load(kref, False, store, http)
+            o, _ = load(oref, False, store, http)
+        except ClauseError as err:
+            skipped.append({"pair": pair, "reason": str(err)})
+            continue
+        k, o = _prep(store, k["ref"]) or k, _prep(store, o["ref"]) or o
+        if k.get("rules_hash") != ck or o.get("rules_hash") != co:
+            skipped.append({"pair": pair, "reason": "rules changed since it was confirmed"})
+            continue
+        diffs = compare_rules(k, o)
+        bad = [d["code"] for d in diffs if d["severity"] in ("high", "medium")]
+        if bad:
+            skipped.append({"pair": pair, "reason": "material differences today: " + ", ".join(bad)})
+            continue
+        mid = match_mod.match_id(kref, oref)
+        store.upsert_match(mid, kref, oref, float(e.get("score") or match_mod.GAME_SCORE), diffs)
+        store.commit()
+        store.set_match_status(mid, "confirmed", by=f"{e.get('confirmed_by') or 'unknown'} (imported)")
+        imported.append(mid)
+    return {"imported": len(imported), "match_ids": imported, "skipped": skipped}
 
 
 def _sync_capped(store: Store, http: Http, v: str, max_events, on_progress=None, on_warn=None) -> dict:
@@ -343,10 +433,20 @@ def run_sync(store: Store, venues: list[str], max_events: int | None = None, on_
 # ------------------------------------------------------------------ the API
 
 
+def trust_strict_default() -> bool:
+    """CLAUSE_TRUST_STRICT=1: treat strict automatic matches as tradeable without a person confirming them. Off by
+    default. The strict tier was 491/491 correct on labelled pairs (95% lower bound 99.2%), but it is not zero risk."""
+    return os.environ.get("CLAUSE_TRUST_STRICT", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+TRUSTED_NOTE = "trusted strict automatic match (CLAUSE_TRUST_STRICT=1): not confirmed by a person"
+
+
 class Clause:
-    def __init__(self, db: str | Path | None = None):
+    def __init__(self, db: str | Path | None = None, trust_strict: bool | None = None):
         self.db = db
         self._store: Store | None = None
+        self.trust_strict = trust_strict_default() if trust_strict is None else trust_strict
 
     @property
     def store(self) -> Store:
@@ -368,13 +468,28 @@ class Clause:
         mb, _ = load(b, live, self.store)
         return compare_payload(ma, mb, text)
 
-    def check(self, a: str, b: str, live: bool = False) -> dict:
-        """SAFE only if the pair is tradeable (registered) or passes every automatic gate (unregistered), with fresh data."""
-        ma, _ = load(a, live, self.store)
-        mb, _ = load(b, live, self.store)
+    def check(self, a: str, b: str, live: bool = True) -> dict:
+        """SAFE only for a confirmed, tradeable pair. Fetches both markets live by default (no sync needed); if a venue
+        is unreachable it falls back to the local snapshot, which then has to be fresh."""
+        fallback: list[str] = []
+
+        def get(ref: str) -> dict:
+            if not live:
+                return load(ref, False, self.store)[0]
+            try:
+                return load(ref, True, self.store)[0]
+            except ClauseError as e:
+                venue, ident = parse_ref(ref)
+                if not self.store.get(f"{venue}:{ident}"):
+                    raise
+                fallback.append(f"{ref}: venue unreachable ({e}); used the local snapshot")
+                return load(ref, False, self.store)[0]
+
+        ma, mb = get(a), get(b)
+        live = live and not fallback  # the freshness gate applies to snapshot data
         ka, kb = _prep(self.store, ma["ref"]) or ma, _prep(self.store, mb["ref"]) or mb  # live fetches were just stored
         now = datetime.now(timezone.utc)
-        row, reasons, notes, diffs = None, [], [], compare_rules(ka, kb)
+        row, reasons, notes, diffs = None, [], list(fallback), compare_rules(ka, kb)
         k, o = (ka, kb) if ka["venue"] == "kalshi" else (kb, ka)
         if k["venue"] != "kalshi" or o["venue"] == "kalshi":
             reasons.append("pairs are Kalshi vs another venue; these two are not")
@@ -388,10 +503,16 @@ class Clause:
             tier, diffs = r["tier"], r["differences"]
             # SAFE means one thing everywhere: a confirmed, tradeable pair. A strict auto-match is a strong
             # candidate but has not been vouched for, registered or not.
-            if tier == "strict":
-                reasons.append("unconfirmed: strict auto-match only; confirm with `clause match confirm <id> --by NAME`")
-                if not row.get("match_id"):
-                    notes.append("not in the registry yet: run `clause match run` first")
+            if tier == "strict" and self.trust_strict:
+                notes.append(TRUSTED_NOTE)
+            elif tier == "strict":
+                if not row.get("match_id"):  # register it so the user can review and confirm it right away
+                    mid = match_mod.match_id(k["ref"], o["ref"])
+                    self.store.upsert_match(mid, k["ref"], o["ref"], row["score"], diffs)
+                    self.store.commit()
+                    row = self.store.get_match(mid) or {**row, "match_id": mid}
+                reasons.append(f"unconfirmed: strong automatic match, not yet confirmed by a person. Review with "
+                               f"`clause match show {row['match_id']}`, then `clause match confirm {row['match_id']} --by NAME`")
             elif tier != "tradeable":
                 reasons += r["reasons"] or [f"pair is {tier}, not tradeable"]
         res = {"match_id": row.get("match_id") if row else None}
@@ -399,6 +520,10 @@ class Clause:
             "verdict": "NOT_SAFE" if reasons else "SAFE", "safe": not reasons, "reasons": reasons, "notes": notes,
             **res, "tier": tier, "a": _side(ka, ka["ref"], now), "b": _side(kb, kb["ref"], now), "differences": diffs,
         })
+
+    def import_confirmations(self, source: str) -> dict:
+        """Import confirmed pairs from a `clause match export` file or URL. See import_confirmations()."""
+        return envelope(import_confirmations(self.store, source))
 
     def pairs(self, tier: str = "tradeable", against: str | None = None, limit: int = 100) -> dict:
         """Kalshi <-> other-venue pairs for the given tier, best score first (at most MAX_LIMIT).
@@ -413,16 +538,22 @@ class Clause:
         if venue == "kalshi":
             raise ClauseError("--against must be a non-Kalshi venue (poly or polyus)")
         now, items = datetime.now(timezone.utc), []
-        rows = self.store.list_matches("confirmed", False, 0.0, 100_000) if tier == "tradeable" else self.store.list_matches(None, False, 0.0, SCAN_ROWS)
+        trusting = tier == "tradeable" and self.trust_strict
+        if tier == "tradeable" and not trusting:
+            rows = self.store.list_matches("confirmed", False, 0.0, 100_000)
+        else:
+            rows = self.store.list_matches(None, False, 0.0, SCAN_ROWS)
         for r in rows:
             if venue and not r["poly_ref"].startswith(venue + ":"):
                 continue
             it = _pair_item(self.store, r, now)
+            if trusting and it["tier"] == "strict":
+                it = {**it, "tier": "tradeable", "trusted": True, "reasons": [], "notes": [TRUSTED_NOTE]}
             if tier == "all" or it["tier"] == tier:
                 items.append(it)
                 if len(items) >= limit:
                     break
-        return envelope(items)
+        return {**envelope(items), "price_notice": PRICE_NOTICE}
 
     def search(self, query: str, venue: str | None = None, limit: int = 20) -> dict:
         if limit < 1:

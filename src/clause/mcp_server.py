@@ -1,7 +1,8 @@
 """`clause mcp`: a minimal stdio MCP server (newline-delimited JSON-RPC 2.0), stdlib only.
 
-Tools: rules, check, pairs, search, changes. Each returns the same JSON as the matching `--json` command.
-stdout carries protocol messages only; anything else goes to stderr.
+Tools: rules, check, pairs, search, changes, sync. Each returns the same JSON as the matching `--json` command.
+stdout carries protocol messages only; anything else goes to stderr. While the server runs, a background
+`clause sync --loop` keeps the local data fresh (unless CLAUSE_AUTOSYNC=0).
 """
 
 from __future__ import annotations
@@ -10,7 +11,8 @@ import json
 import sys
 
 from . import __version__
-from .api import MAX_LIMIT, Clause, describe
+from . import background
+from .api import MAX_LIMIT, Clause, data_status, describe, has_data
 from .models import ClauseError
 
 PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")  # versions we speak; others get 2025-06-18
@@ -26,12 +28,12 @@ TOOLS = {
     ),
     "check": (
         "Is it safe to treat two markets as the same contract? Returns verdict SAFE or NOT_SAFE with reasons. Use before hedging or arbitraging across venues.",
-        {"a": (_S, "First market ref"), "b": (_S, "Second market ref"), "live": (_B, "Fetch both fresh from the venues")},
+        {"a": (_S, "First market ref"), "b": (_S, "Second market ref"), "live": (_B, "Fetch both fresh from the venues (default true)")},
         ["a", "b"],
-        lambda c, a: c.check(a["a"], a["b"], live=a.get("live", False)),
+        lambda c, a: c.check(a["a"], a["b"], live=a.get("live", True)),
     ),
     "pairs": (
-        "List Kalshi vs other-venue pairs with both refs, prices (and their age in seconds), the gap, the tier and the reasons. tier: tradeable (default, safe to trade), strict, review or all.",
+        "List Kalshi vs other-venue pairs with both refs, prices (and their age in seconds), the gap, the tier and the reasons. tier: tradeable (default, safe to trade), strict, review or all. Prices are snapshot quotes, not live order books: tell the user to check live bid/ask before trading.",
         {"tier": (_S, "tradeable | strict | review | all"), "against": (_S, "poly or polyus"), "limit": (_I, "Max pairs (default 50)")},
         [],
         lambda c, a: c.pairs(a.get("tier", "tradeable"), a.get("against"), a.get("limit", 50)),
@@ -48,7 +50,23 @@ TOOLS = {
         [],
         lambda c, a: c.changes(a.get("since"), a.get("limit", 50)),
     ),
+    "sync": (
+        "Make sure market data is being kept fresh and report how fresh it is (markets per venue, last sync time, "
+        "whether background syncing is running). Starts background syncing if it isn't running. The first full sync "
+        "takes about 5 minutes; check and rules work before it finishes.",
+        {},
+        [],
+        lambda c, a: _sync_tool(c),
+    ),
 }
+
+NEEDS_DATA = {"pairs", "search", "changes"}
+
+
+def _sync_tool(clause: Clause) -> dict:
+    db = clause.store.path
+    started = background.autosync_enabled() and background.start(db) is not None
+    return data_status(clause.store, running=started or background.running(db), started=started)
 
 
 def tool_list() -> list[dict]:
@@ -78,6 +96,9 @@ def call_tool(clause: Clause, name: str, args: dict) -> dict:
         if "limit" in args:
             args = {**args, "limit": max(1, min(int(args["limit"]), MAX_LIMIT))}
         data = fn(clause, args)
+        if name in NEEDS_DATA and not has_data(clause.store):
+            data = {**data, "note": "No local data yet. A background sync is loading it (about 5 minutes the first time); "
+                                    "call the sync tool to see progress. check and rules work right now."}
         return {"content": [{"type": "text", "text": json.dumps(data, default=str, allow_nan=False)}]}
     except Exception as e:
         return {"content": [{"type": "text", "text": json.dumps({"schema_version": 1, "error": describe(e, clause.db)})}], "isError": True}
@@ -108,6 +129,16 @@ def handle(clause: Clause, msg: dict) -> dict | None:
     if method == "tools/call":
         return ok(call_tool(clause, params.get("name", ""), params.get("arguments") or {}))
     return fail(-32601, f"method not found: {method}")
+
+
+def run(clause: Clause) -> None:
+    """Serve on stdio, keeping the data fresh in the background while the agent is connected."""
+    proc = background.start(clause.store.path) if background.autosync_enabled() else None
+    try:
+        serve(clause)
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
 
 
 def serve(clause: Clause, stdin=None, stdout=None) -> None:

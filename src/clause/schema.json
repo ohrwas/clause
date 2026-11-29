@@ -4,107 +4,363 @@
   "title": "clause --json output, schema_version 1",
   "description": "Every `--json` output is one JSON object with schema_version. Lists are {schema_version, items}. Errors are {schema_version, error}. JSONL events (sync --loop, watch run) are one object per line. New fields may be added without a version bump; unknown fields must be ignored.",
   "$defs": {
-    "version": { "const": 1 },
-    "nullable_number": { "type": ["number", "null"] },
+    "version": {
+      "const": 1
+    },
+    "nullable_number": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
     "error": {
       "type": "object",
-      "required": ["schema_version", "error"],
-      "properties": { "schema_version": { "$ref": "#/$defs/version" }, "error": { "type": "string" } }
+      "required": [
+        "schema_version",
+        "error"
+      ],
+      "properties": {
+        "schema_version": {
+          "$ref": "#/$defs/version"
+        },
+        "error": {
+          "type": "string"
+        }
+      }
     },
     "side": {
       "type": "object",
-      "required": ["ref", "venue", "yes_price", "price_age_s"],
+      "required": [
+        "ref",
+        "venue",
+        "yes_price",
+        "price_age_s"
+      ],
       "properties": {
-        "ref": { "type": "string" },
-        "venue": { "enum": ["kalshi", "poly", "polyus"] },
-        "title": { "type": ["string", "null"] },
-        "close_time": { "type": ["string", "null"] },
-        "status": { "type": ["string", "null"] },
-        "yes_price": { "$ref": "#/$defs/nullable_number" },
-        "price_age_s": { "type": ["integer", "null"], "description": "Seconds since this market was last refreshed from the venue." },
-        "url": { "type": ["string", "null"] }
+        "ref": {
+          "type": "string"
+        },
+        "venue": {
+          "enum": [
+            "kalshi",
+            "poly",
+            "polyus"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "close_time": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "yes_price": {
+          "$ref": "#/$defs/nullable_number"
+        },
+        "price_age_s": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Seconds since this market was last refreshed from the venue."
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "difference": {
       "type": "object",
-      "required": ["code", "severity", "message"],
+      "required": [
+        "code",
+        "severity",
+        "message"
+      ],
       "properties": {
-        "code": { "type": "string" },
-        "severity": { "enum": ["high", "medium", "low", "info"] },
-        "message": { "type": "string" }
+        "code": {
+          "type": "string"
+        },
+        "severity": {
+          "enum": [
+            "high",
+            "medium",
+            "low",
+            "info"
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
       }
     },
     "pair": {
       "type": "object",
-      "required": ["match_id", "tier", "reasons", "status", "score", "kalshi", "other", "gap", "differences"],
+      "required": [
+        "match_id",
+        "tier",
+        "reasons",
+        "status",
+        "score",
+        "kalshi",
+        "other",
+        "gap",
+        "differences"
+      ],
       "properties": {
-        "match_id": { "type": "string" },
-        "tier": { "enum": ["tradeable", "strict", "review", "rejected"] },
-        "reasons": { "type": "array", "items": { "type": "string" } },
-        "status": { "enum": ["candidate", "confirmed", "rejected"] },
-        "score": { "type": "number" },
-        "kalshi": { "$ref": "#/$defs/side" },
-        "other": { "$ref": "#/$defs/side" },
-        "gap": { "$ref": "#/$defs/nullable_number" },
-        "differences": { "type": "array", "items": { "$ref": "#/$defs/difference" } }
+        "match_id": {
+          "type": "string"
+        },
+        "tier": {
+          "enum": [
+            "tradeable",
+            "strict",
+            "review",
+            "rejected"
+          ]
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "status": {
+          "enum": [
+            "candidate",
+            "confirmed",
+            "rejected"
+          ]
+        },
+        "score": {
+          "type": "number"
+        },
+        "kalshi": {
+          "$ref": "#/$defs/side"
+        },
+        "other": {
+          "$ref": "#/$defs/side"
+        },
+        "gap": {
+          "$ref": "#/$defs/nullable_number"
+        },
+        "differences": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/difference"
+          }
+        },
+        "trusted": {
+          "type": "boolean",
+          "description": "true when a strict automatic match is counted as tradeable because CLAUSE_TRUST_STRICT=1 (not confirmed by a person)"
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
       }
     },
     "pairs": {
       "type": "object",
-      "required": ["schema_version", "items"],
+      "required": [
+        "schema_version",
+        "items"
+      ],
       "properties": {
-        "schema_version": { "$ref": "#/$defs/version" },
-        "items": { "type": "array", "items": { "$ref": "#/$defs/pair" } }
+        "schema_version": {
+          "$ref": "#/$defs/version"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/pair"
+          }
+        },
+        "price_notice": {
+          "type": "string",
+          "description": "Prices are snapshot quotes, not live order books"
+        }
       }
     },
     "check": {
       "type": "object",
-      "required": ["schema_version", "verdict", "safe", "reasons", "a", "b", "differences"],
+      "required": [
+        "schema_version",
+        "verdict",
+        "safe",
+        "reasons",
+        "a",
+        "b",
+        "differences"
+      ],
       "properties": {
-        "schema_version": { "$ref": "#/$defs/version" },
-        "verdict": { "enum": ["SAFE", "NOT_SAFE"] },
-        "safe": { "type": "boolean" },
-        "reasons": { "type": "array", "items": { "type": "string" }, "description": "Empty when SAFE." },
-        "match_id": { "type": ["string", "null"] },
-        "tier": { "type": ["string", "null"] },
-        "a": { "$ref": "#/$defs/side" },
-        "b": { "$ref": "#/$defs/side" },
-        "differences": { "type": "array", "items": { "$ref": "#/$defs/difference" } }
+        "schema_version": {
+          "$ref": "#/$defs/version"
+        },
+        "verdict": {
+          "enum": [
+            "SAFE",
+            "NOT_SAFE"
+          ]
+        },
+        "safe": {
+          "type": "boolean"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Empty when SAFE."
+        },
+        "match_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tier": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "a": {
+          "$ref": "#/$defs/side"
+        },
+        "b": {
+          "$ref": "#/$defs/side"
+        },
+        "differences": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/difference"
+          }
+        }
       }
     },
     "rules": {
       "type": "object",
-      "required": ["schema_version", "ref", "title", "analysis"],
+      "required": [
+        "schema_version",
+        "ref",
+        "title",
+        "analysis"
+      ],
       "properties": {
-        "schema_version": { "$ref": "#/$defs/version" },
-        "ref": { "type": "string" },
-        "title": { "type": "string" },
-        "url": { "type": ["string", "null"] },
-        "close_time": { "type": ["string", "null"] },
-        "status": { "type": ["string", "null"] },
-        "yes_price": { "$ref": "#/$defs/nullable_number" },
-        "volume": { "$ref": "#/$defs/nullable_number" },
-        "sources": { "type": ["array", "null"], "items": { "type": "string" } },
-        "analysis": { "type": "object" },
-        "rules": { "type": "string", "description": "Full rules text (omitted with --no-text)." }
+        "schema_version": {
+          "$ref": "#/$defs/version"
+        },
+        "ref": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "close_time": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "yes_price": {
+          "$ref": "#/$defs/nullable_number"
+        },
+        "volume": {
+          "$ref": "#/$defs/nullable_number"
+        },
+        "sources": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "analysis": {
+          "type": "object"
+        },
+        "rules": {
+          "type": "string",
+          "description": "Full rules text (omitted with --no-text)."
+        }
       }
     },
     "event": {
       "type": "object",
-      "required": ["schema_version", "event", "at"],
+      "required": [
+        "schema_version",
+        "event",
+        "at"
+      ],
       "properties": {
-        "schema_version": { "$ref": "#/$defs/version" },
-        "event": { "enum": ["rules_changed", "pair_demoted", "market_closed", "error", "heartbeat", "cycle_done"] },
-        "at": { "type": "string", "description": "ISO 8601 UTC." },
-        "ref": { "type": "string" }
+        "schema_version": {
+          "$ref": "#/$defs/version"
+        },
+        "event": {
+          "enum": [
+            "rules_changed",
+            "pair_demoted",
+            "market_closed",
+            "error",
+            "heartbeat",
+            "cycle_done",
+            "pruned"
+          ]
+        },
+        "at": {
+          "type": "string",
+          "description": "ISO 8601 UTC."
+        },
+        "ref": {
+          "type": "string"
+        }
       }
     }
   },
   "oneOf": [
-    { "$ref": "#/$defs/error" },
-    { "$ref": "#/$defs/pairs" },
-    { "$ref": "#/$defs/check" },
-    { "$ref": "#/$defs/rules" },
-    { "$ref": "#/$defs/event" }
+    {
+      "$ref": "#/$defs/error"
+    },
+    {
+      "$ref": "#/$defs/pairs"
+    },
+    {
+      "$ref": "#/$defs/check"
+    },
+    {
+      "$ref": "#/$defs/rules"
+    },
+    {
+      "$ref": "#/$defs/event"
+    }
   ]
 }

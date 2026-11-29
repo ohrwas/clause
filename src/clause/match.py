@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 
 from .diff import _PU_GAME, _abbrs, _parse_dt, month_days, comparator_kinds, comparators, facet_conflicts, headline_numbers, headline_years, side_conflict, teams
+from .games import game_key, same_game
 
 STOP = set(
     """will the a an of in on at to by for be is are was were and or if this that market markets resolve resolves
@@ -89,7 +90,7 @@ def _vector(tokens: list[str], idf: dict[str, float]) -> tuple[dict[str, float],
 
 def _date_factor(a: dict, b: dict) -> float:
     gt = game_token(a)
-    if gt and gt == game_token(b):
+    if (gt and gt == game_token(b)) or same_game(a, b):
         return 1.0  # same game on the same day: venues stamp "close" days after it, so the gap says nothing
     da, db = _parse_dt(a.get("close_time")), _parse_dt(b.get("close_time"))
     if not da or not db:
@@ -141,7 +142,40 @@ def find_candidates(
     top_k: int = 3,
     progress: Callable[[int, int], None] | None = None,
 ) -> list[dict]:
-    """Return candidate pairs [{kalshi, poly, score, text_sim}] sorted by score desc."""
+    """Return candidate pairs [{kalshi, poly, score, text_sim}] sorted by score desc.
+
+    Head-to-head games are paired by structure first (league, date, teams, side: see games.py); everything else by
+    TF-IDF text similarity gated by dates, numbers and contract structure.
+    """
+    structured = _game_pairs(kalshi, poly)
+    seen = {(c["kalshi"]["ref"], c["poly"]["ref"]) for c in structured}
+    out = structured + [c for c in _text_candidates(kalshi, poly, min_score, top_k, progress)
+                        if (c["kalshi"]["ref"], c["poly"]["ref"]) not in seen]
+    out.sort(key=lambda d: -d["score"])
+    return out
+
+
+GAME_SCORE = 0.99  # a structural same-game/same-side match; the rules are still compared before anything is strict
+
+
+def _game_pairs(kalshi: list[dict], other: list[dict]) -> list[dict]:
+    """Same game, same team side: Kalshi 'Pittsburgh wins' <-> Polymarket US 'aec-nhl-tor-pit-….pit'."""
+    buckets: dict[tuple, list[dict]] = defaultdict(list)
+    for k in kalshi:
+        key = game_key(k)
+        if key:
+            buckets[key].append(k)
+    out = []
+    for p in other:
+        key = game_key(p)
+        for k in buckets.get(key, ()) if key else ():
+            g = same_game(k, p)
+            if g and g["same_side"]:
+                out.append({"kalshi": k, "poly": p, "score": GAME_SCORE, "text_sim": 1.0})
+    return out
+
+
+def _text_candidates(kalshi, poly, min_score, top_k, progress) -> list[dict]:
     k_tokens = [tokenize(doc_text(m)) for m in kalshi]
     p_tokens = [tokenize(doc_text(m)) for m in poly]
 
@@ -187,7 +221,6 @@ def find_candidates(
         scored.sort(reverse=True)
         for score, sim, i in scored[:top_k]:
             out.append({"kalshi": kalshi[i], "poly": poly[j], "score": round(score, 4), "text_sim": round(sim, 4)})
-    out.sort(key=lambda d: -d["score"])
     return out
 
 
@@ -208,16 +241,16 @@ def auto_tier(row: dict, kalshi: dict, other: dict, differences: list[dict]) -> 
     Returns {"tier": "strict" | "not_strict", "reasons": [why not]}. Precision over recall: any doubt fails a gate.
     """
     why: list[str] = []
+    for d in differences:  # concrete rule differences first: they say *why* two markets differ
+        if d["severity"] in ("high", "medium"):
+            why.append(f"{d['severity']} difference {d['code']}: {d['message']}")
+        elif d["code"] == "INCLUSIVITY_DIFF":
+            why.append("INCLUSIVITY_DIFF: one side counts the threshold itself, the other does not")
     score = row.get("score")
     if score is None:
         why.append("the two markets don't look like the same contract (no match found)")
     elif score < AUTO_FLOOR:
         why.append(f"match score {score:.2f} is below the strict floor {AUTO_FLOOR}")
-    for d in differences:
-        if d["severity"] in ("high", "medium"):
-            why.append(f"{d['severity']} difference {d['code']}: {d['message']}")
-        elif d["code"] == "INCLUSIVITY_DIFF":
-            why.append("INCLUSIVITY_DIFF: one side counts the threshold itself, the other does not")
     ka, ko = headline_numbers(kalshi), headline_numbers(other)
     if ka and ko and not (teams(kalshi) or teams(other)) and comparator_kinds(kalshi) != comparator_kinds(other):
         why.append("comparators differ (above/at least/exactly) on a numeric contract")

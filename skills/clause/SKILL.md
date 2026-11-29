@@ -1,44 +1,51 @@
 ---
 name: clause
-description: Read, risk-check, diff and cross-match prediction-market resolution rules (Kalshi, Polymarket, Polymarket US) with the `clause` CLI or its MCP tools. Use it when the user asks:
-  - whether a market's rules are ambiguous
+description: >-
+  Read, risk-check, diff and cross-match prediction-market resolution rules on Kalshi, Polymarket and Polymarket US,
+  using the `clause` MCP tools or CLI. Use it when the user asks:
   - whether a Kalshi market and a Polymarket market are really the same bet
   - which cross-venue pairs are safe to trade
+  - whether a market's rules are ambiguous
   - what changed in a market's rules
-  - to monitor markets for rule edits
 ---
 
 # clause: prediction-market rules tooling
 
-If the `clause` MCP tools are connected (`rules`, `check`, `pairs`, `search`, `changes`), use them. Otherwise run the CLI with `--json` and parse the output: every object has `schema_version`, lists come back as `items`, and errors come back as `error`.
+## How to call clause
+
+- **MCP tools** (`check`, `rules`, `pairs`, `search`, `changes`, `sync`): use them if they're connected.
+- **CLI:** otherwise run the CLI with `--json`. Every object it returns has `schema_version`, lists come back as `items`, and errors come back as `error`.
 
 Market refs:
-- `kalshi:TICKER`
-- `poly:slug`
-- `polyus:slug`, or `polyus:slug.side` for one side of a Polymarket US moneyline, spread or total
-- a Polymarket URL
+- Kalshi: `kalshi:TICKER`
+- Polymarket: `poly:slug`
+- Polymarket US: `polyus:slug`, or `polyus:slug.side` for one side of a moneyline, spread or total
+- a Polymarket URL also works
 
-## Pick the command
+## Pick the tool
 
-| Question | Command |
+| Question | Use |
 |---|---|
-| "Is Kalshi X the same bet as Polymarket Y?" | `clause check kalshi:X polyus:Y --json`. SAFE (exit 0) only for a confirmed pair. If the reason is "unconfirmed", the auto-match is strong but needs the user to review and confirm it. |
-| "Which pairs can I trade?" | `clause pairs --json` (tradeable tier). Use `--tier strict` for good unconfirmed candidates. |
-| "Are this market's rules ambiguous?" | `clause rules <ref> --json` (works with no sync) |
-| "Which big markets have risky rules?" | `clause flags --min-score 30 --json` |
-| "Did the rules change?" | `clause changes --since 24h --json`, then `clause diff <ref> --json` |
-| "Find a market's ref" | `clause search "<words>" --json` |
-| "No data yet" error or empty results | Run `clause sync` once (about 5 minutes) and tell the user it's a one-time step. |
+| "Is Kalshi X the same bet as Polymarket Y?" | `check` with a and b. It fetches both markets live, so it works with no setup. |
+| "Which pairs can I trade?" | `pairs` (tradeable). For good candidates that still need confirming, use tier `strict`. |
+| "Are this market's rules ambiguous?" | `rules` (works with no setup) |
+| "Did the rules change?" | `changes`, then `rules` for a market |
+| "Find a market's ref" | `search` (needs data, see below) |
+| "Is the data ready / fresh?" | `sync` reports freshness and starts background syncing if needed. |
 
 ## Reading results
 
-- **`check` / `pairs`:** only `tradeable` pairs (confirmed, no material difference, rules unchanged since confirmation) are safe to act on automatically. For anything else, show the user the `reasons`.
-- **`analysis.flags[]` (from `rules`):** each flag has a code, severity, message and evidence. Quote the evidence.
-- **`analysis.score` (from `rules`):** a score of 30 or more means "read the rules carefully before trading".
-- **Differences:** any high one (`THRESHOLD_DIFF`, `COMPARATOR_DIFF`, `YEAR_DIFF`, `SCOPE_DIFF`, `SIDE_DIFF`, or `CLOSE_TIME_DIFF` over 30 days) means the two markets are not the same bet.
-- **Heuristics:** flags and matching are heuristics. Before claiming how a market will resolve, read its `rules` text yourself.
+- **`check` verdict SAFE:** the pair is confirmed and unchanged since confirmation, so it is safe to act on.
+- **`check` verdict NOT_SAFE:** read `reasons` and report the first one, which is the most concrete.
+  - If the reason says "unconfirmed: strong automatic match", the markets very likely are the same bet, but a person must confirm it. Tell the user, and give them the `match_id` and the `clause match show <id>` / `clause match confirm <id> --by NAME` commands.
+  - Never confirm on the user's behalf without showing them both rules and getting a yes.
+- **`pairs` prices and gap:** these are snapshot quotes, not live order books. Always tell the user to check live bid/ask (and fees) before trading. Never present a gap as a guaranteed profit.
+- **`notes`:** mention them. For example, "used the local snapshot", or "trusted strict automatic match (CLAUSE_TRUST_STRICT=1): not confirmed by a person".
+- **Empty `search`/`pairs`/`changes` with a `note` about the first sync:** the data is still loading, which takes about 5 minutes the first time. Say so. `check` and `rules` work meanwhile.
+- **Any high difference** (`THRESHOLD_DIFF`, `COMPARATOR_DIFF`, `YEAR_DIFF`, `SCOPE_DIFF`, `SIDE_DIFF`) means it's not the same bet.
+- **Flags and matching are heuristics.** Before claiming how a market will resolve, quote its `rules` text.
 
 ## Don'ts
 
-- Don't run `clause sync` more than once per session. A re-sync takes about 45s, the first one about 5 minutes.
-- Don't run `clause match confirm` on the user's behalf without showing them both rules and getting a yes. A confirmation is what makes a pair tradeable for bots.
+- Don't call `clause sync` from the CLI when the MCP server is running. It already keeps the data fresh.
+- Don't present NOT_SAFE "unconfirmed" as "different markets". It means "probably the same, needs a person to confirm".

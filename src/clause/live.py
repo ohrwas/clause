@@ -10,6 +10,7 @@ is no lock to get wrong. (Other clause processes are still serialised by BEGIN I
 from __future__ import annotations
 
 import queue
+import sqlite3
 import threading
 import time
 from collections.abc import Callable
@@ -115,6 +116,8 @@ class _Either:
         return self.a.is_set() or self.b.is_set()
 
 
+PRUNE_DAYS = 30  # markets closed longer ago than this are deleted (daily, during sync)
+
 def sync_cycle(
     store: Store, http_factory: Callable[[], Http] = Http, venues=None, on_event: OnEvent | None = None, stop=None
 ) -> dict:
@@ -187,9 +190,17 @@ def sync_cycle(
         before = store.live_count(v) - r["new"]
         if r["seen"] >= max(1, before // 2):
             r["stale"] = _close_stale(store, v, started, on_event)
+            store.set_full_sync(v, started)  # lets status tell "first sync still loading" from "fresh"
         else:
             r["partial"] = True
             _emit(on_event, _event("error", venue=v, error=f"{v} returned far fewer markets than stored; not marking stale"))
+    if not stopped and store.prune_due():  # at most once a day: drop markets closed 30+ days ago
+        try:
+            pruned = store.prune(PRUNE_DAYS)
+            if pruned["markets"]:
+                _emit(on_event, _event("pruned", **pruned))
+        except sqlite3.Error as e:
+            _emit(on_event, _event("error", error=f"prune failed: {e}"))
     result = {
         "started": started, "seconds": round(time.monotonic() - t0, 1), "stopped": stopped, "venues": res,
         "errors": [f"{v}: {r['error']}" for v, r in res.items() if "error" in r],

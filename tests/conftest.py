@@ -171,6 +171,13 @@ class FakeVenues:
 
 
 @pytest.fixture(autouse=True)
+def no_background_sync(monkeypatch):
+    """`clause mcp` normally starts a background `sync --loop` (real network). Tests opt in explicitly."""
+    monkeypatch.setenv("CLAUSE_AUTOSYNC", "0")
+    monkeypatch.delenv("CLAUSE_TRUST_STRICT", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def no_sleep(monkeypatch):
     """Retry/backoff and watch loops must never really sleep."""
     monkeypatch.setattr("time.sleep", lambda *_a, **_k: None)

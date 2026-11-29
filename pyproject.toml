@@ -1,6 +1,6 @@
 [project]
 name = "clause-cli"
-version = "0.1.0"
+version = "0.2.0"
 description = "Resolution-rules parser, differ, watcher and cross-venue match registry for prediction markets (Kalshi, Polymarket)."
 readme = "README.md"
 requires-python = ">=3.10"

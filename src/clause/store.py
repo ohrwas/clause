@@ -6,7 +6,7 @@ import json
 import os
 import sqlite3
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .models import VENUES, ClauseError, Market, rules_hash
@@ -117,6 +117,14 @@ class Store:
         self._abort()
 
     # ---------- analyzer versioning ----------
+
+    def set_full_sync(self, venue: str, at: str) -> None:
+        self._set_meta(f"full_sync:{venue}", at)
+
+    def full_syncs(self) -> dict[str, str]:
+        """Venue -> time of its last complete sync (every open market fetched)."""
+        return {r["key"].split(":", 1)[1]: r["value"]
+                for r in self.db.execute("SELECT key, value FROM meta WHERE key LIKE 'full_sync:%'")}
 
     def _set_meta(self, key: str, value: str) -> None:
         self.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, value))
@@ -270,6 +278,44 @@ class Store:
         )
         self.db.commit()
         return cur.rowcount
+
+    def prune(self, days: int = 30) -> dict:
+        """Delete markets that closed (left the open feed) more than `days` ago, with their rule history, changes,
+        watchlist entries and pairs, plus rules text nothing points to any more. Keeps the database from growing
+        forever. Open markets and everything recent are never touched."""
+        if days < 1:
+            raise ValueError("days must be 1 or more")
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        old = "SELECT ref FROM markets WHERE COALESCE(status,'') IN ('stale','closed') AND last_seen < ?"
+        with self.db:
+            n = {
+                "matches": self.db.execute(f"DELETE FROM matches WHERE kalshi_ref IN ({old}) OR poly_ref IN ({old})",
+                                           (cutoff, cutoff)).rowcount,
+                "rule_versions": self.db.execute(f"DELETE FROM rule_versions WHERE ref IN ({old})", (cutoff,)).rowcount,
+                "changes": self.db.execute(f"DELETE FROM changes WHERE ref IN ({old})", (cutoff,)).rowcount,
+                "watchlist": self.db.execute(f"DELETE FROM watchlist WHERE ref IN ({old})", (cutoff,)).rowcount,
+                "markets": self.db.execute(
+                    "DELETE FROM markets WHERE COALESCE(status,'') IN ('stale','closed') AND last_seen < ?", (cutoff,)
+                ).rowcount,
+            }
+            n["rule_texts"] = self.db.execute(
+                "DELETE FROM rule_texts WHERE hash NOT IN (SELECT rules_hash FROM markets WHERE rules_hash IS NOT NULL) "
+                "AND hash NOT IN (SELECT hash FROM rule_versions) "
+                "AND hash NOT IN (SELECT old_hash FROM changes WHERE old_hash IS NOT NULL) "
+                "AND hash NOT IN (SELECT new_hash FROM changes WHERE new_hash IS NOT NULL)"
+            ).rowcount
+            self.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_prune', ?)", (now_iso(),))
+        return n
+
+    def prune_due(self, every_hours: int = 24) -> bool:
+        row = self.db.execute("SELECT value FROM meta WHERE key='last_prune'").fetchone()
+        if not row:
+            return True
+        try:
+            last = datetime.fromisoformat(row["value"])
+        except ValueError:
+            return True
+        return datetime.now(timezone.utc) - last > timedelta(hours=every_hours)
 
     def closing_refs(self, venue: str, before: str) -> list[dict]:
         """Markets mark_stale(venue, before) is about to hide: [{ref, title, url}]. Call it first."""

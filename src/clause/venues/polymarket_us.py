@@ -82,10 +82,30 @@ def normalize(m: dict) -> list[Market]:
     if len(sides) < 2 or _is_yes_no(sides):
         yes = next((s for s in sides if str(s.get("description", "")).strip().lower() == "yes"), None)
         return [Market(id=slug, outcome=_txt(m.get("title")) or None, yes_price=_float((yes or {}).get("price")), **common)]
+    names = [_team_name(s) for s in sides]
+    if _is_moneyline(m) and all(names):
+        # Full team names ("Toronto Maple Leafs") let a game be matched to Kalshi, which names teams by city/school
+        # ("Toronto"). Not part of the rules hash, so this never registers as a rule change.
+        common["event_title"] = " vs ".join(names)
     return [
-        Market(id=f"{slug}.{key}", outcome=str(s.get("description") or "") or None, yes_price=_float(s.get("price")), **common)
-        for key, s in zip(_side_keys(sides), sides)
+        Market(
+            id=f"{slug}.{key}",
+            outcome=(name if common["event_title"] else None) or str(s.get("description") or "") or None,
+            yes_price=_float(s.get("price")),
+            **common,
+        )
+        for key, s, name in zip(_side_keys(sides), sides, names)
     ]
+
+
+def _team_name(side: dict) -> str | None:
+    team = side.get("team")
+    name = team.get("name") if isinstance(team, dict) else None
+    return str(name).strip() or None if name else None
+
+
+def _is_moneyline(m: dict) -> bool:
+    return "moneyline" in {str(m.get("marketType") or "").lower(), str(m.get("sportsMarketType") or "").lower()}
 
 
 def iter_markets(
