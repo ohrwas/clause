@@ -69,6 +69,7 @@ class Store:
             self._migrate_matches()
             if self.db.execute("SELECT 1 FROM markets LIMIT 1").fetchone() is None:
                 self._set_meta("analyzer_version", str(ANALYZER_VERSION))
+            self._migrate_full_sync_tracking()
         except ClauseError:
             self._abort()
             raise
@@ -117,6 +118,15 @@ class Store:
         self._abort()
 
     # ---------- analyzer versioning ----------
+
+    def _migrate_full_sync_tracking(self) -> None:
+        """Databases from before full syncs were recorded: count the venues they already hold as synced, once.
+        New databases start tracked and empty, so a half-finished first sync never reads as 'has data'."""
+        if self.db.execute("SELECT 1 FROM meta WHERE key='full_sync_tracking'").fetchone():
+            return
+        for r in self.db.execute("SELECT venue, MAX(last_seen) last FROM markets GROUP BY venue").fetchall():
+            self.db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)", (f"full_sync:{r['venue']}", r["last"]))
+        self._set_meta("full_sync_tracking", "1")
 
     def set_full_sync(self, venue: str, at: str) -> None:
         self._set_meta(f"full_sync:{venue}", at)

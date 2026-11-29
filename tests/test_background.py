@@ -103,3 +103,21 @@ def test_a_few_checked_markets_are_not_data_for_pairs(cli, venues):
     assert "clause sync" in cli("pairs").output
     cli("sync", expect=0)
     assert "clause sync" not in cli("pairs").output.split("No tradeable")[0]
+
+
+def test_half_finished_first_sync_is_not_data_but_old_synced_dbs_are(tmp_path):
+    from clause.api import has_data
+    from clause.models import Market
+    from clause.store import Store
+    s = Store(tmp_path / "new.db")  # new DB: tracked from the start
+    s.upsert_markets([Market(venue="kalshi", id=f"K-{i}", event_id="E", event_title="E", title="T", outcome=None,
+                             rules="r") for i in range(50)])
+    assert not has_data(s)  # markets streaming in, but no venue has finished a full sync
+    s.set_full_sync("kalshi", "2026-01-01T00:00:00+00:00")
+    assert has_data(s)
+    old = tmp_path / "old.db"  # a database from before tracking existed: already-synced venues count
+    s2 = Store(old)
+    s2.upsert_markets([Market(venue="poly", id="p1", event_id="E", event_title="E", title="T", outcome=None, rules="r")])
+    s2.db.execute("DELETE FROM meta WHERE key LIKE 'full_sync%'")
+    s2.db.commit()
+    assert has_data(Store(old))
