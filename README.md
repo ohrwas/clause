@@ -20,14 +20,11 @@ uv tool install git+https://github.com/ohrwas/clause      # or, once published: 
 **Connect your AI agent** (one more step):
 
 ```bash
-clause connect claude    # Claude Code
-clause connect codex     # OpenAI Codex
-clause connect cursor    # Cursor
+clause connect claude    # Claude (Claude Code)
+clause connect codex     # ChatGPT (Codex)
 ```
 
-**Other agents:** any agent that speaks MCP can use the stdio command `clause mcp`.
-
-**What `connect` changes:** run `clause connect <agent> --print` to see the changes first. Existing config files are backed up, and running it twice is safe. Codex and Cursor ask you once to approve the new server.
+**What `connect` changes:** run `clause connect <agent> --print` to see the changes first. Existing config files are backed up, and running it twice is safe. ChatGPT's Codex asks you once to approve the new server.
 
 **Nothing else to set up:**
 - While your agent is connected, clause keeps its market data fresh in the background (a re-sync every 5 minutes), so you never need to run `clause sync` yourself.
