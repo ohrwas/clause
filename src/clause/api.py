@@ -35,7 +35,7 @@ from .store import Store, _db_message, default_db_path, now_iso
 from .venues import fetch_market, iter_markets
 
 TIERS = ("tradeable", "strict", "review", "all")
-AGENTS = ("claude", "codex", "cursor")
+AGENTS = ("claude", "codex")
 PRICE_NOTICE = ("Prices and gap are snapshot quotes (last trade, or bid/ask mid) from the last sync, not live order "
                 "books, and ignore fees. Check each venue's current bid/ask and size before trading.")
 FRESH_SECONDS = 600  # a pair is only tradeable/SAFE while both markets were synced within this many seconds
@@ -655,10 +655,10 @@ def _write(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
-def connect(agent: str, print_only: bool = False, home: Path | None = None, force: bool = False) -> dict:
+def connect(agent: str, print_only: bool = False, home: Path | None = None) -> dict:
     """Register `clause mcp` with an agent. Idempotent; edits keep existing entries and back the file up first.
 
-    A different, user-made `clause` entry is never overwritten unless force=True (Cursor only)."""
+    A different, user-made `clause` entry is never overwritten."""
     agent = (agent or "").strip().lower()
     if agent not in AGENTS:
         raise ClauseError(f"unknown agent '{agent}' (use {', '.join(AGENTS)}; any other MCP agent: run `clause mcp` as a stdio server)")
@@ -676,50 +676,27 @@ def connect(agent: str, print_only: bool = False, home: Path | None = None, forc
         if p.returncode and "already exists" not in said:
             raise ClauseError(f"`{res['command']}` failed: {said or p.returncode}")
         return envelope({**res, "action": "unchanged" if p.returncode else "added"})
-    if agent == "codex":
-        path = (home / ".codex" if home else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")) / "config.toml"
-        block = f"[mcp_servers.clause]\ncommand = {json.dumps(cmd)}\nargs = [\"mcp\"]\n"
-        res.update(path=str(path), config=block)
-        text = path.read_text(encoding="utf-8") if path.exists() else ""
-        if tomllib is None:
-            raise ClauseError(f"this Python can't parse TOML safely; add this to {path} by hand:\n{block}")
-        try:
-            existing = tomllib.loads(text).get("mcp_servers", {})
-        except tomllib.TOMLDecodeError as e:
-            raise ClauseError(f"{path} is not valid TOML ({e}); fix it, then re-run") from None
-        if isinstance(existing, dict) and "clause" in existing:
-            return envelope({**res, "action": "unchanged" if _ours(existing["clause"], cmd) else "exists_custom"})
-        new = text + ("\n" if text and not text.endswith("\n\n") else "") + block
-        try:
-            ok = tomllib.loads(new)["mcp_servers"]["clause"]["args"] == ["mcp"]
-        except (tomllib.TOMLDecodeError, KeyError, TypeError):
-            ok = False
-        if not ok:
-            raise ClauseError(f"can't add the clause entry to {path} without breaking it; add this by hand:\n{block}")
-        if print_only:
-            return envelope({**res, "action": "would_add"})
-        res["backup"] = _backup(path)
-        _write(path, new)
-        return envelope({**res, "action": "added"})
-    path = (home or Path.home()) / ".cursor" / "mcp.json"
-    entry = {"command": cmd, "args": ["mcp"]}
-    res.update(path=str(path), config=json.dumps({"mcpServers": {"clause": entry}}, indent=2))
+    path = (home / ".codex" if home else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")) / "config.toml"
+    block = f"[mcp_servers.clause]\ncommand = {json.dumps(cmd)}\nargs = [\"mcp\"]\n"
+    res.update(path=str(path), config=block)
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    if tomllib is None:
+        raise ClauseError(f"this Python can't parse TOML safely; add this to {path} by hand:\n{block}")
     try:
-        raw = path.read_text(encoding="utf-8") if path.exists() else ""
-        cfg = json.loads(raw) if raw.strip() else {}
-        servers = cfg.get("mcpServers", {}) if isinstance(cfg, dict) else None
-        if not isinstance(servers, dict):
-            raise ValueError("expected an object with an \"mcpServers\" object")
-    except ValueError as e:
-        raise ClauseError(f"{path} is not valid JSON for Cursor ({e}); fix or move it, then re-run") from None
-    if "clause" in servers and not force:
-        return envelope({**res, "action": "unchanged" if _ours(servers["clause"], cmd) else "exists_custom"})
-    if servers.get("clause") == entry:
-        return envelope({**res, "action": "unchanged"})
-    action = "updated" if "clause" in servers else "added"
+        existing = tomllib.loads(text).get("mcp_servers", {})
+    except tomllib.TOMLDecodeError as e:
+        raise ClauseError(f"{path} is not valid TOML ({e}); fix it, then re-run") from None
+    if isinstance(existing, dict) and "clause" in existing:
+        return envelope({**res, "action": "unchanged" if _ours(existing["clause"], cmd) else "exists_custom"})
+    new = text + ("\n" if text and not text.endswith("\n\n") else "") + block
+    try:
+        ok = tomllib.loads(new)["mcp_servers"]["clause"]["args"] == ["mcp"]
+    except (tomllib.TOMLDecodeError, KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise ClauseError(f"can't add the clause entry to {path} without breaking it; add this by hand:\n{block}")
     if print_only:
-        return envelope({**res, "action": "would_" + ("update" if action == "updated" else "add")})
+        return envelope({**res, "action": "would_add"})
     res["backup"] = _backup(path)
-    cfg["mcpServers"] = {**servers, "clause": entry}
-    _write(path, json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
-    return envelope({**res, "action": action})
+    _write(path, new)
+    return envelope({**res, "action": "added"})

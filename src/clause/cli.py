@@ -36,7 +36,7 @@ app = typer.Typer(
     "  clause check <a> <b>   same bet? SAFE (exit 0) or NOT SAFE (exit 1) + reasons. No setup needed\n"
     "  clause sync            snapshot every market (once, ~5 min) for pairs / search / flags\n"
     "  clause pairs           pairs that are safe to trade across venues\n\n"
-    "AI agents: `clause connect claude|codex|cursor` (data then stays fresh automatically).\n"
+    "AI agents: `clause connect claude|codex` (data then stays fresh automatically).\n"
     "Market refs: kalshi:TICKER, poly:slug, polyus:slug[.side] (Polymarket URLs work too).",
     no_args_is_help=True,
     add_completion=False,
@@ -908,19 +908,18 @@ def mcp():
 @app.command("connect")
 @_guard
 def connect_cmd(
-    agent: Annotated[str, typer.Argument(help="claude, codex or cursor.")],
+    agent: Annotated[str, typer.Argument(help="claude (Claude Code) or codex (ChatGPT's Codex).")],
     print_only: Annotated[bool, typer.Option("--print", help="Show what would be done without doing it.")] = False,
-    force: Annotated[bool, typer.Option("--force", help="Cursor: replace a different existing `clause` entry.")] = False,
     json_out: JsonOpt = False,
 ):
     """Register `clause mcp` with an AI agent in one step (idempotent; config files are backed up first).
 
     Any other MCP-capable agent: point it at the stdio command `clause mcp`.
     """
-    data = connect(agent, print_only, force=force)
+    data = connect(agent, print_only)
     if _emit(data, json_out):
         return
-    verb = {"added": "Connected", "updated": "Updated", "unchanged": "Already connected", "exists_custom": "Exists (custom), left unchanged"}.get(data["action"], "Would do")
+    verb = {"added": "Connected", "unchanged": "Already connected", "exists_custom": "Exists (custom), left unchanged"}.get(data["action"], "Would do")
     out.print(f"[bold]{verb}[/bold]: {escape(data.get('command') or data['path'])} ({data['action']})")
     if print_only and data.get("config"):
         out.print(escape(data["config"]))

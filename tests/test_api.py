@@ -263,9 +263,16 @@ def test_mcp_survives_garbage_and_keeps_stdout_clean(db):
 def test_connect_print_does_nothing(cli, tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("CODEX_HOME", raising=False)
-    for agent in ("claude", "codex", "cursor"):
+    for agent in ("claude", "codex"):
         j = cli("connect", agent, "--print", "--json", expect=0).json()
         assert j["printed_only"] and j["action"].startswith("would")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_connect_cursor_is_no_longer_supported(cli, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    err = cli("connect", "cursor", "--json", expect=1).json()["error"]
+    assert "unknown agent 'cursor'" in err and "clause mcp" in err
     assert list(tmp_path.iterdir()) == []
 
 
@@ -282,32 +289,6 @@ def test_connect_codex_idempotent_and_backs_up(cli, tmp_path, monkeypatch):
     assert len(list(cfg.parent.glob("config.toml.bak-*"))) == 1
     assert cli("connect", "codex", "--json", expect=0).json()["action"] == "unchanged"
     assert cfg.read_text() == text and text.count("[mcp_servers.clause]") == 1
-
-
-def test_connect_cursor_merges_and_is_idempotent(cli, tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    cfg = tmp_path / ".cursor" / "mcp.json"
-    assert cli("connect", "cursor", "--json", expect=0).json()["action"] == "added"  # no file yet: created, no backup
-    assert json.loads(cfg.read_text()) == {"mcpServers": {"clause": {"command": CMD, "args": ["mcp"]}}}
-    cfg.write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}, "keep": 1}))
-    assert cli("connect", "cursor", "--json", expect=0).json()["action"] == "added"
-    got = json.loads(cfg.read_text())
-    assert got["keep"] == 1 and got["mcpServers"]["other"] == {"command": "x"} and got["mcpServers"]["clause"] == {"command": CMD, "args": ["mcp"]}
-    assert len(list(cfg.parent.glob("mcp.json.bak-*"))) == 1
-    assert cli("connect", "cursor", "--json", expect=0).json()["action"] == "unchanged"
-
-
-def test_connect_cursor_refuses_broken_json(cli, tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    cfg = tmp_path / ".cursor" / "mcp.json"
-    cfg.parent.mkdir()
-    cfg.write_text("{not json")
-    assert "not valid JSON" in cli("connect", "cursor", "--json", expect=1).json()["error"]
-    assert cfg.read_text() == "{not json"
-    for bad in ("[]", "null", '{"mcpServers": []}'):  # M2: wrong-shaped JSON is a clean error, not an AttributeError
-        cfg.write_text(bad)
-        assert "not valid JSON" in cli("connect", "cursor", "--json", expect=1).json()["error"]
-        assert cfg.read_text() == bad
 
 
 def test_connect_claude_runs_claude_cli(cli, monkeypatch):
@@ -474,19 +455,21 @@ def test_m1_codex_honors_codex_home(tmp_path, monkeypatch):
     assert r["path"] == str(tmp_path / "elsewhere" / "config.toml") and (tmp_path / "elsewhere" / "config.toml").exists()
 
 
-def test_m2_cursor_keeps_mode_follows_symlink_keeps_custom_entry(tmp_path):
-    real = tmp_path / "dotfiles" / "mcp.json"
+def test_m2_codex_keeps_mode_follows_symlink_keeps_custom_entry(tmp_path):
+    real = tmp_path / "dotfiles" / "config.toml"
     real.parent.mkdir()
-    real.write_text(json.dumps({"mcpServers": {"clause": {"command": "/opt/mine", "args": ["serve"]}, "名前": {"command": "é"}}}, ensure_ascii=False))
+    real.write_text('model = "x"\n# 名前\n', encoding="utf-8")
     real.chmod(0o600)
-    link = tmp_path / ".cursor" / "mcp.json"
+    link = tmp_path / ".codex" / "config.toml"
     link.parent.mkdir()
     link.symlink_to(real)
-    r = api_mod.connect("cursor", home=tmp_path)
-    assert r["action"] == "exists_custom" and json.loads(real.read_text())["mcpServers"]["clause"]["command"] == "/opt/mine"
-    assert api_mod.connect("cursor", home=tmp_path, force=True)["action"] == "updated"
+    assert api_mod.connect("codex", home=tmp_path)["action"] == "added"
     assert link.is_symlink() and real.stat().st_mode & 0o777 == 0o600
-    assert "名前" in real.read_text() and json.loads(real.read_text())["mcpServers"]["clause"]["command"] == CMD
+    text = real.read_text(encoding="utf-8")
+    assert "名前" in text and "[mcp_servers.clause]" in text
+    real.write_text('[mcp_servers.clause]\ncommand = "/opt/mine"\nargs = ["serve"]\n')
+    assert api_mod.connect("codex", home=tmp_path)["action"] == "exists_custom"
+    assert "/opt/mine" in real.read_text()
 
 
 def test_l4_mcp_negotiates_protocol_version():

@@ -249,13 +249,12 @@ def fake_run(monkeypatch):
 @pytest.mark.parametrize("agent,needle", [
     ("claude", "mcp add"),
     ("codex", "mcp_servers.clause"),
-    ("cursor", "mcpServers"),
 ])
 def test_connect_print_shows_plan_and_changes_nothing(cli, home, fake_run, agent, needle):
     r = cli("connect", "--print", agent, expect=0)
     assert needle in r.output and "clause" in r.output and "mcp" in r.output
     assert fake_run == []
-    assert not (home / ".codex").exists() and not (home / ".cursor").exists()
+    assert not (home / ".codex").exists()
 
 
 def test_connect_unknown_agent_is_clean_error(cli, home, fake_run):
@@ -273,38 +272,6 @@ def test_connect_claude_missing_cli_is_clean_error(cli, home, monkeypatch, fake_
     monkeypatch.setattr("shutil.which", lambda *a, **k: None)
     r = cli("connect", "claude")
     assert r.exit_code != 0 and r.output.strip()
-
-
-def test_connect_cursor_creates_config_and_is_idempotent(cli, home, fake_run):
-    cli("connect", "cursor", expect=0)
-    p = home / ".cursor" / "mcp.json"
-    entry = json.loads(p.read_text())["mcpServers"]["clause"]
-    assert _is_clause_cmd(entry["command"]) and entry["args"] == ["mcp"]
-    first = p.read_text()
-    cli("connect", "cursor", expect=0)
-    assert p.read_text() == first
-
-
-def test_connect_cursor_keeps_existing_entries_and_backs_up(cli, home, fake_run):
-    p = home / ".cursor" / "mcp.json"
-    p.parent.mkdir()
-    original = {"mcpServers": {"other": {"command": "x", "args": ["y"]}}, "extra": 1}
-    p.write_text(json.dumps(original))
-    cli("connect", "cursor", expect=0)
-    j = json.loads(p.read_text())
-    assert j["mcpServers"]["other"] == {"command": "x", "args": ["y"]} and j["extra"] == 1
-    assert "clause" in j["mcpServers"]
-    backups = [f for f in p.parent.iterdir() if f != p]
-    assert backups and json.loads(backups[0].read_text()) == original
-
-
-def test_connect_cursor_invalid_existing_json_is_not_clobbered(cli, home, fake_run):
-    p = home / ".cursor" / "mcp.json"
-    p.parent.mkdir()
-    p.write_text("{ not json")
-    r = cli("connect", "cursor")
-    assert r.exit_code != 0
-    assert p.read_text() == "{ not json"
 
 
 def test_connect_codex_creates_toml_and_is_idempotent(cli, home, fake_run):
